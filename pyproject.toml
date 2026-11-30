@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lanstream"
+version = "0.1.0"
+description = "Server-routed LAN collaboration application over TCP Control Plane and reliable multi-stream UDP Data Plane"
+requires-python = ">=3.12"
+dependencies = [
+    "cryptography>=42.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["lanstream*"]
+
+[tool.setuptools.package-data]
+"lanstream.web_ui" = ["assets/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

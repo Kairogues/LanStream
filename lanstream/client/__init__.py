@@ -1,0 +1,21 @@
+"""Client domain module: Session runtime, Server Discovery, Offline Outbox, and CLI launcher."""
+
+from __future__ import annotations
+
+from lanstream.client.entrypoint import (
+    DEFAULT_DOWNLOAD_DIRECTORY,
+    ClientConfiguration,
+    build_client_argument_parser,
+    parse_client_arguments,
+    run_client_cli,
+    run_client_coroutine,
+)
+
+__all__: list[str] = [
+    "ClientConfiguration",
+    "DEFAULT_DOWNLOAD_DIRECTORY",
+    "build_client_argument_parser",
+    "parse_client_arguments",
+    "run_client_cli",
+    "run_client_coroutine",
+]
