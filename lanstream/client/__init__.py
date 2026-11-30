@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from lanstream.client.chat_history_store import (
+    ClientChatHistoryStore,
+    ClientChatMessage,
+)
 from lanstream.client.control_plane_client import (
     ClientAuthenticationError,
     ClientControlPlaneError,
@@ -21,6 +25,8 @@ from lanstream.client.entrypoint import (
 
 __all__: list[str] = [
     "ClientAuthenticationError",
+    "ClientChatHistoryStore",
+    "ClientChatMessage",
     "ClientConfiguration",
     "ClientControlPlaneError",
     "ClientSessionEvent",

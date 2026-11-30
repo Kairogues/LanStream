@@ -1,19 +1,32 @@
-"""Explicit raw-socket asyncio Client Control Plane session manager."""
+"""Explicit raw-socket asyncio Client Control Plane and UDP Data Plane Session manager."""
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import socket
 from types import TracebackType
+import uuid
 
+from lanstream.client.chat_history_store import (
+    ClientChatHistoryStore,
+    ClientChatMessage,
+)
 from lanstream.protocol import (
+    DIRECT_MESSAGE_STREAM_ID,
+    GLOBAL_ROOM_STREAM_ID,
+    MAXIMUM_CHAT_MESSAGE_CHARACTER_COUNT,
     PROTOCOL_VERSION,
     STANDARD_CONTROL_PLANE_ERROR_MESSAGES,
+    ChatMessageRecord,
+    ChatScope,
     ControlPlaneErrorCode,
     ControlPlaneFrameBuffer,
     ControlPlaneMessageType,
+    DataPlanePacketError,
     DisconnectReason,
+    MessageDeliveryState,
     OnlineUserPresence,
     ProtocolFrameError,
     RawControlPlaneFrame,
@@ -22,6 +35,7 @@ from lanstream.protocol import (
     encode_encrypted_control_plane_frame,
     encode_plaintext_control_plane_frame,
     validate_disconnect_payload,
+    validate_username,
     validate_wire_port_number,
     validate_wire_protocol_version,
 )
@@ -30,9 +44,21 @@ from lanstream.security import (
     CryptographicVerificationError,
     EphemeralX25519Handshake,
 )
+from lanstream.transport import (
+    DataPlaneSessionLink,
+    DeliveredStreamMessage,
+    disable_windows_udp_connection_reset,
+)
 
 CLIENT_SOCKET_READ_CHUNK_SIZE_BYTES: int = 16_384
+CLIENT_UDP_RECEIVE_BUFFER_BYTES: int = 65_535
 DEFAULT_CONNECT_TIMEOUT_SECONDS: float = 5.0
+DEFAULT_MESSAGE_DELIVERY_TIMEOUT_SECONDS: float = 5.0
+
+
+def _format_utc_timestamp_iso() -> str:
+    """Return the current UTC timestamp formatted as ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`."""
+    return datetime.now(tz=UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 class ClientControlPlaneError(Exception):
@@ -101,14 +127,14 @@ class ClientSessionSnapshot:
 
 @dataclass(frozen=True)
 class ClientSessionEvent:
-    """Real-time Session lifecycle or presence event emitted by LanStreamClient."""
+    """Real-time Session lifecycle, presence, or chat event emitted by LanStreamClient."""
 
     event_type: str
     payload: dict[str, object]
 
 
 class LanStreamClient:
-    """Client runtime managing raw TCP Control Plane and UDP Data Plane Session state."""
+    """Client runtime managing raw TCP Control Plane and reliable UDP Data Plane state."""
 
     def __init__(
         self,
@@ -126,13 +152,19 @@ class LanStreamClient:
 
         self._control_plane_socket: socket.socket | None = None
         self._data_plane_udp_socket: socket.socket | None = None
+        self._data_plane_link: DataPlaneSessionLink | None = None
         self._session_cipher: AesGcmSessionCipher | None = None
         self._session_snapshot: ClientSessionSnapshot | None = None
         self._online_users: tuple[OnlineUserPresence, ...] = ()
+        self._chat_history_store: ClientChatHistoryStore = ClientChatHistoryStore()
+        self._outbound_delivery_futures: dict[str, asyncio.Future[None]] = {}
+
         self._frame_buffer: ControlPlaneFrameBuffer = ControlPlaneFrameBuffer()
         self._send_lock: asyncio.Lock = asyncio.Lock()
         self._receive_loop_task: asyncio.Task[None] | None = None
+        self._udp_receive_loop_task: asyncio.Task[None] | None = None
         self._presence_queues: set[asyncio.Queue[tuple[OnlineUserPresence, ...]]] = set()
+        self._incoming_message_queues: set[asyncio.Queue[ClientChatMessage]] = set()
         self._event_queues: set[asyncio.Queue[ClientSessionEvent]] = set()
         self._is_connected: bool = False
 
@@ -151,12 +183,28 @@ class LanStreamClient:
         """Return the most recent online Users list received via PRESENCE_UPDATE."""
         return self._online_users
 
+    @property
+    def global_room_messages(self) -> tuple[ClientChatMessage, ...]:
+        """Return an ordered snapshot of Global Room messages in this Session."""
+        return self._chat_history_store.global_room_messages
+
+    @property
+    def direct_messages_by_username(self) -> dict[str, tuple[ClientChatMessage, ...]]:
+        """Return an ordered snapshot of Direct Message threads keyed by other username."""
+        return self._chat_history_store.direct_messages_by_username
+
     def subscribe_presence_updates(self) -> asyncio.Queue[tuple[OnlineUserPresence, ...]]:
         """Create and register an asyncio.Queue receiving live PRESENCE_UPDATE snapshots."""
         subscriber_queue: asyncio.Queue[tuple[OnlineUserPresence, ...]] = asyncio.Queue()
         self._presence_queues.add(subscriber_queue)
         if self._online_users:
             subscriber_queue.put_nowait(self._online_users)
+        return subscriber_queue
+
+    def subscribe_incoming_messages(self) -> asyncio.Queue[ClientChatMessage]:
+        """Create and register an asyncio.Queue receiving live inbound UDP chat messages."""
+        subscriber_queue: asyncio.Queue[ClientChatMessage] = asyncio.Queue()
+        self._incoming_message_queues.add(subscriber_queue)
         return subscriber_queue
 
     def subscribe_client_events(self) -> asyncio.Queue[ClientSessionEvent]:
@@ -191,6 +239,8 @@ class LanStreamClient:
             "is_encrypted": False,
             "session": None,
             "online_users": [],
+            "global_room_messages": [],
+            "direct_messages": {},
         }
 
     async def __aenter__(self) -> LanStreamClient:
@@ -220,6 +270,7 @@ class LanStreamClient:
         event_loop = asyncio.get_running_loop()
         self._frame_buffer = ControlPlaneFrameBuffer()
         self._online_users = ()
+        self._clear_conversation_history()
 
         control_plane_socket = self._prepare_control_plane_socket()
         self._control_plane_socket = control_plane_socket
@@ -233,13 +284,20 @@ class LanStreamClient:
                     ),
                     timeout=self._connect_timeout_seconds,
                 )
-            except (ConnectionRefusedError, TimeoutError, socket.gaierror, OSError) as connect_error:
+            except (
+                ConnectionRefusedError,
+                TimeoutError,
+                socket.gaierror,
+                OSError,
+            ) as connect_error:
                 raise ServerUnreachableError(
                     f"Unable to reach Server at {server_host}:{server_control_plane_port}."
                 ) from connect_error
+
             local_socket_address = control_plane_socket.getsockname()
             local_ip_address = str(local_socket_address[0])
             local_control_plane_tcp_port = int(local_socket_address[1])
+            resolved_server_ip_address = str(control_plane_socket.getpeername()[0])
 
             data_plane_udp_socket = self._prepare_data_plane_udp_socket(local_ip_address)
             self._data_plane_udp_socket = data_plane_udp_socket
@@ -318,6 +376,19 @@ class LanStreamClient:
                 local_control_plane_tcp_port=local_control_plane_tcp_port,
                 local_data_plane_udp_port=local_data_plane_udp_port,
             )
+
+            data_plane_link = DataPlaneSessionLink(
+                session_id=snapshot.session_id,
+                session_cipher=session_cipher,
+                udp_socket=data_plane_udp_socket,
+                remote_udp_address=(
+                    resolved_server_ip_address,
+                    server_data_plane_udp_port,
+                ),
+                on_message_delivered=self._handle_delivered_data_plane_message,
+            )
+            await data_plane_link.start()
+            self._data_plane_link = data_plane_link
             self._session_snapshot = snapshot
             self._is_connected = True
             self._publish_client_event(
@@ -328,13 +399,66 @@ class LanStreamClient:
                     "session": snapshot.to_dictionary(),
                 },
             )
+            self._udp_receive_loop_task = event_loop.create_task(
+                self._run_data_plane_receive_loop()
+            )
             self._receive_loop_task = event_loop.create_task(
                 self._run_control_plane_receive_loop()
             )
             return snapshot
         except BaseException:
+            if self._data_plane_link is not None:
+                await self._data_plane_link.stop()
+                self._data_plane_link = None
             self._reset_session_resources()
             raise
+
+    def start_global_message(self, body: str) -> ClientChatMessage:
+        """Dispatch a Global Room chat message on UDP Stream 0 and return its initial state."""
+        return self._start_outbound_chat_message(
+            scope=ChatScope.GLOBAL,
+            recipient_username=None,
+            body=body,
+        )
+
+    def start_direct_message(
+        self,
+        recipient_username: str,
+        body: str,
+    ) -> ClientChatMessage:
+        """Dispatch a private Direct Message on UDP Stream 1 and return its initial state."""
+        return self._start_outbound_chat_message(
+            scope=ChatScope.DIRECT,
+            recipient_username=recipient_username,
+            body=body,
+        )
+
+    async def send_global_message(
+        self,
+        body: str,
+        *,
+        timeout_seconds: float = DEFAULT_MESSAGE_DELIVERY_TIMEOUT_SECONDS,
+    ) -> ClientChatMessage:
+        """Send a Global Room message on Stream 0 and await Server UDP acknowledgment."""
+        dispatched_message = self.start_global_message(body)
+        return await self._await_message_delivery(
+            dispatched_message=dispatched_message,
+            timeout_seconds=timeout_seconds,
+        )
+
+    async def send_direct_message(
+        self,
+        recipient_username: str,
+        body: str,
+        *,
+        timeout_seconds: float = DEFAULT_MESSAGE_DELIVERY_TIMEOUT_SECONDS,
+    ) -> ClientChatMessage:
+        """Send a private Direct Message on Stream 1 and await Server UDP acknowledgment."""
+        dispatched_message = self.start_direct_message(recipient_username, body)
+        return await self._await_message_delivery(
+            dispatched_message=dispatched_message,
+            timeout_seconds=timeout_seconds,
+        )
 
     async def disconnect(self) -> None:
         """Gracefully send DISCONNECT and close the Client's TCP and UDP sockets."""
@@ -366,12 +490,185 @@ class LanStreamClient:
             await asyncio.gather(self._receive_loop_task, return_exceptions=True)
             self._receive_loop_task = None
 
+        await self._stop_data_plane_runtime()
         self._reset_session_resources()
+        self._clear_conversation_history()
         if has_active_connection:
             self._publish_client_event(
                 "session_disconnected",
                 self._build_disconnected_event_payload(str(DisconnectReason.USER_REQUESTED)),
             )
+
+    def _start_outbound_chat_message(
+        self,
+        *,
+        scope: ChatScope,
+        recipient_username: str | None,
+        body: str,
+    ) -> ClientChatMessage:
+        """Validate, store, publish, and enqueue an outbound Stream 0 or Stream 1 message."""
+        if (
+            not self._is_connected
+            or self._session_snapshot is None
+            or self._data_plane_link is None
+        ):
+            raise ClientControlPlaneError(
+                "Connect to a LanStream Server before sending messages.",
+                error_code="NOT_CONNECTED",
+            )
+        if not isinstance(body, str) or len(body.strip()) == 0:
+            raise ValueError("Chat message body must be a non-empty string.")
+        if len(body) > MAXIMUM_CHAT_MESSAGE_CHARACTER_COUNT:
+            raise ValueError(
+                f"Chat message exceeds {MAXIMUM_CHAT_MESSAGE_CHARACTER_COUNT} characters."
+            )
+
+        validated_recipient: str | None = None
+        target_stream_id = GLOBAL_ROOM_STREAM_ID
+        if scope == ChatScope.DIRECT:
+            if not isinstance(recipient_username, str):
+                raise ValueError("Direct Message requires a recipient username.")
+            validated_recipient = validate_username(recipient_username.strip())
+            if validated_recipient == self._session_snapshot.username:
+                raise ValueError("Direct Messages must target another User.")
+            target_stream_id = DIRECT_MESSAGE_STREAM_ID
+
+        wire_record = ChatMessageRecord(
+            message_id=str(uuid.uuid4()),
+            sender_username=self._session_snapshot.username,
+            scope=scope,
+            body=body,
+            sent_at_iso=_format_utc_timestamp_iso(),
+            recipient_username=validated_recipient,
+        )
+        initial_client_message = ClientChatMessage.from_wire_record(
+            wire_record,
+            delivery_state=MessageDeliveryState.SENDING,
+        )
+        self._chat_history_store.store_message(
+            initial_client_message,
+            local_username=self._session_snapshot.username,
+        )
+        self._publish_client_event(
+            "chat_message",
+            {"message": initial_client_message.to_dictionary()},
+        )
+
+        delivery_future = self._data_plane_link.enqueue_reliable_message(
+            stream_id=target_stream_id,
+            payload_bytes=wire_record.to_wire_json_bytes(),
+        )
+        self._outbound_delivery_futures[wire_record.message_id] = delivery_future
+        delivery_future.add_done_callback(
+            lambda completed_future, tracked_id=wire_record.message_id: (
+                self._handle_outbound_delivery_completion(
+                    tracked_id,
+                    completed_future,
+                )
+            )
+        )
+        return initial_client_message
+
+    async def _await_message_delivery(
+        self,
+        *,
+        dispatched_message: ClientChatMessage,
+        timeout_seconds: float,
+    ) -> ClientChatMessage:
+        """Await UDP acknowledgment completion and return the updated message record."""
+        delivery_future = self._outbound_delivery_futures.get(
+            dispatched_message.message_id
+        )
+        if delivery_future is not None:
+            await asyncio.wait_for(
+                asyncio.shield(delivery_future),
+                timeout=timeout_seconds,
+            )
+        updated_message = self._chat_history_store.lookup_message(
+            dispatched_message.message_id
+        )
+        if updated_message is not None:
+            return updated_message
+        return dispatched_message.with_delivery_state(MessageDeliveryState.DELIVERED)
+
+    def _handle_outbound_delivery_completion(
+        self,
+        message_id: str,
+        completed_future: asyncio.Future[None],
+    ) -> None:
+        """Transition an acknowledged outbound message from `sending` to `delivered`."""
+        self._outbound_delivery_futures.pop(message_id, None)
+        if completed_future.cancelled() or completed_future.exception() is not None:
+            return
+
+        updated_message = self._chat_history_store.update_delivery_state(
+            message_id=message_id,
+            delivery_state=MessageDeliveryState.DELIVERED,
+        )
+        if updated_message is not None:
+            self._publish_client_event(
+                "message_delivery",
+                {
+                    "message_id": updated_message.message_id,
+                    "scope": str(updated_message.scope),
+                    "recipient_username": updated_message.recipient_username,
+                    "delivery_state": str(updated_message.delivery_state),
+                },
+            )
+
+    def _handle_delivered_data_plane_message(
+        self,
+        delivered_message: DeliveredStreamMessage,
+    ) -> None:
+        """Parse an inbound UDP Stream 0 or Stream 1 message and notify subscribers."""
+        if delivered_message.stream_id not in (
+            GLOBAL_ROOM_STREAM_ID,
+            DIRECT_MESSAGE_STREAM_ID,
+        ):
+            return
+
+        try:
+            wire_record = ChatMessageRecord.from_wire_json_bytes(
+                delivered_message.payload_bytes
+            )
+        except DataPlanePacketError:
+            return
+
+        if (
+            delivered_message.stream_id == GLOBAL_ROOM_STREAM_ID
+            and wire_record.scope != ChatScope.GLOBAL
+        ):
+            return
+        if (
+            delivered_message.stream_id == DIRECT_MESSAGE_STREAM_ID
+            and wire_record.scope != ChatScope.DIRECT
+        ):
+            return
+
+        local_username = (
+            self._session_snapshot.username if self._session_snapshot is not None else ""
+        )
+        incoming_client_message = ClientChatMessage.from_wire_record(
+            wire_record,
+            delivery_state=MessageDeliveryState.DELIVERED,
+        )
+        if not self._chat_history_store.store_message(
+            incoming_client_message,
+            local_username=local_username,
+        ):
+            return
+
+        for subscriber_queue in list(self._incoming_message_queues):
+            subscriber_queue.put_nowait(incoming_client_message)
+        self._publish_client_event(
+            "chat_message",
+            {"message": incoming_client_message.to_dictionary()},
+        )
+
+    def _clear_conversation_history(self) -> None:
+        """Clear in-memory Global and Direct Message lists on Session teardown."""
+        self._chat_history_store.clear()
+        self._outbound_delivery_futures.clear()
 
     def _prepare_control_plane_socket(self) -> socket.socket:
         """Return an explicit non-blocking raw TCP socket for the Control Plane."""
@@ -391,10 +688,18 @@ class LanStreamClient:
         """Return an explicit bound non-blocking raw UDP socket for the Data Plane."""
         if self._injected_data_plane_udp_socket is not None:
             self._injected_data_plane_udp_socket.setblocking(False)
+            disable_windows_udp_connection_reset(self._injected_data_plane_udp_socket)
+            try:
+                bound_port = int(self._injected_data_plane_udp_socket.getsockname()[1])
+            except OSError:
+                bound_port = 0
+            if bound_port == 0:
+                self._injected_data_plane_udp_socket.bind((local_ip_address, 0))
             return self._injected_data_plane_udp_socket
 
         udp_data_plane_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp_data_plane_socket.setblocking(False)
+        disable_windows_udp_connection_reset(udp_data_plane_socket)
         udp_data_plane_socket.bind((local_ip_address, 0))
         return udp_data_plane_socket
 
@@ -527,6 +832,29 @@ class LanStreamClient:
             local_data_plane_udp_port=local_data_plane_udp_port,
         )
 
+    async def _run_data_plane_receive_loop(self) -> None:
+        """Continuously receive UDP Data Plane packets from the Server and feed DataPlaneSessionLink."""
+        event_loop = asyncio.get_running_loop()
+        udp_socket = self._data_plane_udp_socket
+        data_plane_link = self._data_plane_link
+        if udp_socket is None or data_plane_link is None:
+            return
+
+        while self._is_connected:
+            try:
+                raw_datagram_bytes, _ = await event_loop.sock_recvfrom(
+                    udp_socket,
+                    CLIENT_UDP_RECEIVE_BUFFER_BYTES,
+                )
+            except asyncio.CancelledError:
+                raise
+            except (ConnectionResetError, OSError):
+                if not self._is_connected:
+                    break
+                continue
+
+            data_plane_link.receive_raw_datagram(raw_datagram_bytes)
+
     async def _run_control_plane_receive_loop(self) -> None:
         """Continuously receive and process encrypted post-auth Control Plane frames."""
         event_loop = asyncio.get_running_loop()
@@ -573,6 +901,17 @@ class LanStreamClient:
                             ],
                         },
                     )
+                elif raw_frame.header.message_type == ControlPlaneMessageType.HISTORY_SYNC:
+                    local_username = (
+                        self._session_snapshot.username
+                        if self._session_snapshot is not None
+                        else ""
+                    )
+                    synced_payload = self._chat_history_store.merge_history_sync_payload(
+                        payload_dictionary,
+                        local_username=local_username,
+                    )
+                    self._publish_client_event("history_sync", synced_payload)
                 elif raw_frame.header.message_type == ControlPlaneMessageType.DISCONNECT:
                     disconnect_reason = str(validate_disconnect_payload(payload_dictionary))
                     break
@@ -596,13 +935,26 @@ class LanStreamClient:
             pass
         finally:
             is_unexpected_disconnect = self._is_connected
+            await self._stop_data_plane_runtime()
             self._is_connected = False
             self._reset_session_resources()
+            self._clear_conversation_history()
             if is_unexpected_disconnect:
                 self._publish_client_event(
                     "session_disconnected",
                     self._build_disconnected_event_payload(disconnect_reason),
                 )
+
+    async def _stop_data_plane_runtime(self) -> None:
+        """Cancel the UDP receive loop and stop the active DataPlaneSessionLink."""
+        if self._udp_receive_loop_task is not None:
+            self._udp_receive_loop_task.cancel()
+            await asyncio.gather(self._udp_receive_loop_task, return_exceptions=True)
+            self._udp_receive_loop_task = None
+
+        if self._data_plane_link is not None:
+            await self._data_plane_link.stop()
+            self._data_plane_link = None
 
     async def _send_protocol_error_quietly(
         self,

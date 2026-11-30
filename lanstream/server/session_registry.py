@@ -13,6 +13,7 @@ from lanstream.protocol import (
     encode_encrypted_control_plane_frame,
 )
 from lanstream.security import AesGcmSessionCipher
+from lanstream.transport import DataPlaneSessionLink
 
 
 @dataclass
@@ -26,6 +27,7 @@ class ActiveSession:
     control_plane_socket: socket.socket
     data_plane_udp_port: int
     session_cipher: AesGcmSessionCipher
+    data_plane_link: DataPlaneSessionLink | None = field(default=None, repr=False)
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _has_sent_auth_response: asyncio.Event = field(
         default_factory=asyncio.Event,
@@ -114,6 +116,14 @@ class SessionRegistry:
         """Return True if the given username already owns an active Session."""
         return username in self._sessions_by_username
 
+    def get_session_by_id(self, session_id: int) -> ActiveSession | None:
+        """Return the ActiveSession for session_id, or None when inactive."""
+        return self._sessions_by_id.get(session_id)
+
+    def get_session_by_username(self, username: str) -> ActiveSession | None:
+        """Return the ActiveSession currently registered to username, or None when offline."""
+        return self._sessions_by_username.get(username)
+
     def register_session(
         self,
         username: str,
@@ -122,6 +132,7 @@ class SessionRegistry:
         control_plane_socket: socket.socket,
         data_plane_udp_port: int,
         session_cipher: AesGcmSessionCipher,
+        data_plane_link: DataPlaneSessionLink | None = None,
     ) -> ActiveSession:
         """Allocate a monotonic session_id and register a new ActiveSession."""
         if username in self._sessions_by_username:
@@ -136,6 +147,7 @@ class SessionRegistry:
             control_plane_socket=control_plane_socket,
             data_plane_udp_port=data_plane_udp_port,
             session_cipher=session_cipher,
+            data_plane_link=data_plane_link,
         )
         self._sessions_by_id[allocated_session_id] = active_session
         self._sessions_by_username[username] = active_session

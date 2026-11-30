@@ -19,16 +19,30 @@
   const currentUserNameElement = document.getElementById("current-user-name");
   const currentUserStatusPillElement = document.getElementById("current-user-status-pill");
   const currentUserEndpointElement = document.getElementById("current-user-endpoint");
+
+  const globalRoomThreadButtonElement = document.getElementById("global-room-thread-button");
+  const globalRoomUnreadBadgeElement = document.getElementById("global-room-unread-badge");
+  const directThreadsCountElement = document.getElementById("direct-threads-count");
+  const directThreadsListElement = document.getElementById("direct-threads-list");
   const onlineUsersCountElement = document.getElementById("online-users-count");
   const onlineUsersListElement = document.getElementById("online-users-list");
   const disconnectButtonElement = document.getElementById("disconnect-button");
 
+  const activeThreadTitleElement = document.getElementById("active-thread-title");
+  const activeStreamPillElement = document.getElementById("active-stream-pill");
   const connectedServerEndpointElement = document.getElementById("connected-server-endpoint");
   const controlPlanePortElement = document.getElementById("control-plane-port-value");
   const serverUdpPortElement = document.getElementById("server-udp-port-value");
   const metricSessionIdElement = document.getElementById("metric-session-id");
   const metricLocalUdpElement = document.getElementById("metric-local-udp");
   const metricOnlineCountElement = document.getElementById("metric-online-count");
+
+  const conversationFeedElement = document.getElementById("conversation-feed");
+  const messageListElement = document.getElementById("message-list");
+  const composerErrorBannerElement = document.getElementById("composer-error-banner");
+  const messageComposerFormElement = document.getElementById("message-composer-form");
+  const messageBodyInputElement = document.getElementById("message-body-input");
+  const sendMessageButtonElement = document.getElementById("send-message-button");
 
   const AVATAR_COLOR_PALETTE = [
     { background: "#dbeafe", border: "#bfdbfe", foreground: "#1e40af" },
@@ -39,11 +53,34 @@
     { background: "#e0f2fe", border: "#bae6fd", foreground: "#075985" },
   ];
 
+  const DELIVERY_STATE_LABELS = {
+    queued: "Queued",
+    sending: "Sending",
+    delivered: "Delivered",
+  };
+
+  const DELIVERY_STATE_PRIORITY = {
+    queued: 0,
+    sending: 1,
+    delivered: 2,
+  };
+
   const workspaceState = {
     isConnected: false,
     isEncrypted: false,
     session: null,
     onlineUsers: [],
+    globalRoomMessages: [],
+    directMessagesByUsername: {},
+    knownDirectUsernames: [],
+    activeThread: {
+      scope: "global",
+      otherUsername: null,
+    },
+    unreadCounts: {
+      global: 0,
+      direct: {},
+    },
     hasPrefilledServerAddress: false,
   };
 
@@ -68,6 +105,21 @@
     return AVATAR_COLOR_PALETTE[characterHash % AVATAR_COLOR_PALETTE.length];
   }
 
+  function formatMessageTimestamp(isoTimestampText) {
+    if (!isoTimestampText) {
+      return "";
+    }
+    const parsedDate = new Date(isoTimestampText);
+    if (Number.isNaN(parsedDate.getTime())) {
+      return String(isoTimestampText);
+    }
+    return parsedDate.toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  }
+
   function setAuthBanner(activeBannerElement, inactiveBannerElement, bannerMessage) {
     inactiveBannerElement.hidden = true;
     inactiveBannerElement.textContent = "";
@@ -88,6 +140,16 @@
     setAuthBanner(authNoticeBannerElement, authErrorBannerElement, noticeMessage);
   }
 
+  function showComposerErrorMessage(errorMessage) {
+    if (!errorMessage) {
+      composerErrorBannerElement.hidden = true;
+      composerErrorBannerElement.textContent = "";
+      return;
+    }
+    composerErrorBannerElement.textContent = errorMessage;
+    composerErrorBannerElement.hidden = false;
+  }
+
   function prefillServerAddressFromDefaults(defaultsObject) {
     if (workspaceState.hasPrefilledServerAddress || !defaultsObject) {
       return;
@@ -100,6 +162,238 @@
     const defaultPort = defaultsObject.server_control_plane_port || 9000;
     serverAddressInputElement.value = `${defaultHost}:${defaultPort}`;
     workspaceState.hasPrefilledServerAddress = true;
+  }
+
+  function ensureDirectUsernameRegistered(otherUsername) {
+    if (!otherUsername) {
+      return;
+    }
+    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    if (otherUsername === activeUsername) {
+      return;
+    }
+    if (!workspaceState.knownDirectUsernames.includes(otherUsername)) {
+      workspaceState.knownDirectUsernames.push(otherUsername);
+      workspaceState.knownDirectUsernames.sort((leftName, rightName) =>
+        leftName.localeCompare(rightName, undefined, { sensitivity: "base" })
+      );
+    }
+    if (!Array.isArray(workspaceState.directMessagesByUsername[otherUsername])) {
+      workspaceState.directMessagesByUsername[otherUsername] = [];
+    }
+  }
+
+  function selectMonotonicDeliveryState(existingStateValue, incomingStateValue) {
+    const existingNormalized = String(existingStateValue || "").toLowerCase();
+    const incomingNormalized = String(incomingStateValue || "delivered").toLowerCase();
+    const existingPriority =
+      existingNormalized in DELIVERY_STATE_PRIORITY
+        ? DELIVERY_STATE_PRIORITY[existingNormalized]
+        : -1;
+    const incomingPriority =
+      incomingNormalized in DELIVERY_STATE_PRIORITY
+        ? DELIVERY_STATE_PRIORITY[incomingNormalized]
+        : 2;
+    return existingPriority >= incomingPriority ? existingNormalized : incomingNormalized;
+  }
+
+  function upsertMessageInList(targetList, incomingMessage) {
+    if (!incomingMessage || !incomingMessage.message_id) {
+      return false;
+    }
+    const existingIndex = targetList.findIndex(
+      (existingItem) => existingItem.message_id === incomingMessage.message_id
+    );
+    if (existingIndex !== -1) {
+      const existingRecord = targetList[existingIndex];
+      const monotonicDeliveryState = selectMonotonicDeliveryState(
+        existingRecord.delivery_state,
+        incomingMessage.delivery_state
+      );
+      targetList[existingIndex] = {
+        ...existingRecord,
+        ...incomingMessage,
+        delivery_state: monotonicDeliveryState,
+      };
+      return false;
+    }
+    targetList.push(incomingMessage);
+    return true;
+  }
+
+  function resolveOtherUsernameForDirectMessage(messageObject) {
+    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    if (messageObject.sender_username === activeUsername) {
+      return messageObject.recipient_username || null;
+    }
+    return messageObject.sender_username || null;
+  }
+
+  function isThreadCurrentlyActive(scope, otherUsername) {
+    if (scope === "global") {
+      return workspaceState.activeThread.scope === "global";
+    }
+    return (
+      workspaceState.activeThread.scope === "direct" &&
+      workspaceState.activeThread.otherUsername === otherUsername
+    );
+  }
+
+  function selectConversationThread(scope, otherUsername) {
+    showComposerErrorMessage("");
+    if (scope === "direct" && otherUsername) {
+      ensureDirectUsernameRegistered(otherUsername);
+      workspaceState.activeThread = {
+        scope: "direct",
+        otherUsername,
+      };
+      workspaceState.unreadCounts.direct[otherUsername] = 0;
+    } else {
+      workspaceState.activeThread = {
+        scope: "global",
+        otherUsername: null,
+      };
+      workspaceState.unreadCounts.global = 0;
+    }
+    renderThreadNavigation();
+    renderOnlineUsersList();
+    renderActiveThreadHeaderAndComposer();
+    renderConversationMessages(true);
+    messageBodyInputElement.focus();
+  }
+
+  function resetChatWorkspaceState() {
+    workspaceState.globalRoomMessages = [];
+    workspaceState.directMessagesByUsername = {};
+    workspaceState.knownDirectUsernames = [];
+    workspaceState.activeThread = { scope: "global", otherUsername: null };
+    workspaceState.unreadCounts = { global: 0, direct: {} };
+    showComposerErrorMessage("");
+  }
+
+  function applyConversationHistory(globalMessages, directMessagesMap) {
+    if (Array.isArray(globalMessages)) {
+      const mergedGlobal = [];
+      globalMessages.forEach((historicalMessage) => {
+        upsertMessageInList(mergedGlobal, historicalMessage);
+      });
+      workspaceState.globalRoomMessages.forEach((existingMessage) => {
+        upsertMessageInList(mergedGlobal, existingMessage);
+      });
+      workspaceState.globalRoomMessages = mergedGlobal;
+    }
+
+    if (directMessagesMap && typeof directMessagesMap === "object") {
+      Object.entries(directMessagesMap).forEach(([otherUsername, threadMessages]) => {
+        if (!Array.isArray(threadMessages)) {
+          return;
+        }
+        ensureDirectUsernameRegistered(otherUsername);
+        const mergedUserMessages = [];
+        threadMessages.forEach((historicalDirectMessage) => {
+          upsertMessageInList(mergedUserMessages, historicalDirectMessage);
+        });
+        (workspaceState.directMessagesByUsername[otherUsername] || []).forEach(
+          (existingDirectMessage) => {
+            upsertMessageInList(mergedUserMessages, existingDirectMessage);
+          }
+        );
+        workspaceState.directMessagesByUsername[otherUsername] = mergedUserMessages;
+      });
+    }
+  }
+
+  function updateUnreadBadgeElement(badgeElement, unreadCount) {
+    if (!unreadCount || unreadCount <= 0) {
+      badgeElement.hidden = true;
+      badgeElement.textContent = "0";
+      return;
+    }
+    badgeElement.textContent = unreadCount > 99 ? "99+" : String(unreadCount);
+    badgeElement.hidden = false;
+  }
+
+  function renderThreadNavigation() {
+    const isGlobalActive = workspaceState.activeThread.scope === "global";
+    globalRoomThreadButtonElement.classList.toggle("thread-item-active", isGlobalActive);
+    updateUnreadBadgeElement(globalRoomUnreadBadgeElement, workspaceState.unreadCounts.global);
+
+    const onlineUsernameSet = new Set(
+      workspaceState.onlineUsers.map((entry) => entry.username)
+    );
+    const directUsernames = workspaceState.knownDirectUsernames;
+    directThreadsCountElement.textContent = String(directUsernames.length);
+    directThreadsListElement.textContent = "";
+
+    if (!directUsernames.length) {
+      const emptyHintElement = document.createElement("li");
+      emptyHintElement.className = "direct-threads-empty";
+      emptyHintElement.textContent = "Click an online User below to message privately.";
+      directThreadsListElement.appendChild(emptyHintElement);
+      return;
+    }
+
+    directUsernames.forEach((otherUsername) => {
+      const listItemElement = document.createElement("li");
+      const threadButtonElement = document.createElement("button");
+      threadButtonElement.type = "button";
+      threadButtonElement.className = "thread-item";
+      if (isThreadCurrentlyActive("direct", otherUsername)) {
+        threadButtonElement.classList.add("thread-item-active");
+      }
+
+      const avatarWrapperElement = document.createElement("span");
+      avatarWrapperElement.className = "avatar-wrapper";
+
+      const avatarElement = document.createElement("span");
+      avatarElement.className = "user-avatar user-avatar-small";
+      const avatarColors = selectAvatarColors(otherUsername);
+      avatarElement.style.backgroundColor = avatarColors.background;
+      avatarElement.style.borderColor = avatarColors.border;
+      avatarElement.style.color = avatarColors.foreground;
+      avatarElement.textContent = computeUserInitials(otherUsername);
+
+      const statusDotElement = document.createElement("span");
+      statusDotElement.className = "online-status-dot";
+      if (!onlineUsernameSet.has(otherUsername)) {
+        statusDotElement.classList.add("offline-status-dot");
+      }
+      avatarWrapperElement.appendChild(avatarElement);
+      avatarWrapperElement.appendChild(statusDotElement);
+
+      const metaElement = document.createElement("span");
+      metaElement.className = "thread-item-meta";
+
+      const nameElement = document.createElement("span");
+      nameElement.className = "thread-item-name";
+      nameElement.textContent = `@${otherUsername}`;
+
+      const captionElement = document.createElement("span");
+      captionElement.className = "thread-stream-caption mono-text";
+      captionElement.textContent = onlineUsernameSet.has(otherUsername)
+        ? "UDP Stream 1 · Online"
+        : "UDP Stream 1 · Offline";
+
+      metaElement.appendChild(nameElement);
+      metaElement.appendChild(captionElement);
+
+      const unreadBadgeElement = document.createElement("span");
+      unreadBadgeElement.className = "unread-badge mono-text";
+      updateUnreadBadgeElement(
+        unreadBadgeElement,
+        workspaceState.unreadCounts.direct[otherUsername] || 0
+      );
+
+      threadButtonElement.appendChild(avatarWrapperElement);
+      threadButtonElement.appendChild(metaElement);
+      threadButtonElement.appendChild(unreadBadgeElement);
+      threadButtonElement.addEventListener("click", () => {
+        selectConversationThread("direct", otherUsername);
+      });
+
+      listItemElement.appendChild(threadButtonElement);
+      directThreadsListElement.appendChild(listItemElement);
+    });
   }
 
   function renderOnlineUsersList() {
@@ -120,8 +414,28 @@
     const activeUsername = workspaceState.session ? workspaceState.session.username : null;
 
     onlineUsers.forEach((presenceEntry) => {
+      const isCurrentUser = presenceEntry.username === activeUsername;
       const listItemElement = document.createElement("li");
       listItemElement.className = "online-user-row";
+
+      if (!isCurrentUser) {
+        listItemElement.classList.add("online-user-row-interactive");
+        listItemElement.setAttribute("role", "button");
+        listItemElement.setAttribute("tabindex", "0");
+        listItemElement.title = `Open @${presenceEntry.username} Direct Message thread`;
+        if (isThreadCurrentlyActive("direct", presenceEntry.username)) {
+          listItemElement.classList.add("online-user-row-active");
+        }
+        listItemElement.addEventListener("click", () => {
+          selectConversationThread("direct", presenceEntry.username);
+        });
+        listItemElement.addEventListener("keydown", (keyboardEvent) => {
+          if (keyboardEvent.key === "Enter" || keyboardEvent.key === " ") {
+            keyboardEvent.preventDefault();
+            selectConversationThread("direct", presenceEntry.username);
+          }
+        });
+      }
 
       const avatarWrapperElement = document.createElement("div");
       avatarWrapperElement.className = "avatar-wrapper";
@@ -131,7 +445,6 @@
       avatarCircleElement.setAttribute("aria-hidden", "true");
       avatarCircleElement.textContent = computeUserInitials(presenceEntry.username);
 
-      const isCurrentUser = presenceEntry.username === activeUsername;
       if (isCurrentUser) {
         avatarCircleElement.classList.add("user-avatar-self");
       } else {
@@ -176,8 +489,143 @@
 
       listItemElement.appendChild(avatarWrapperElement);
       listItemElement.appendChild(userInfoElement);
+
+      if (!isCurrentUser) {
+        const userUnreadBadgeElement = document.createElement("span");
+        userUnreadBadgeElement.className = "unread-badge mono-text";
+        updateUnreadBadgeElement(
+          userUnreadBadgeElement,
+          workspaceState.unreadCounts.direct[presenceEntry.username] || 0
+        );
+        listItemElement.appendChild(userUnreadBadgeElement);
+      }
+
       onlineUsersListElement.appendChild(listItemElement);
     });
+  }
+
+  function renderActiveThreadHeaderAndComposer() {
+    if (
+      workspaceState.activeThread.scope === "direct" &&
+      workspaceState.activeThread.otherUsername
+    ) {
+      const otherUsername = workspaceState.activeThread.otherUsername;
+      activeThreadTitleElement.textContent = `@${otherUsername}`;
+      activeStreamPillElement.textContent = "Stream 1 · Direct";
+      messageBodyInputElement.placeholder =
+        `Message @${otherUsername} privately on UDP Stream 1...`;
+    } else {
+      activeThreadTitleElement.textContent = "# Global Room";
+      activeStreamPillElement.textContent = "Stream 0 · Broadcast";
+      messageBodyInputElement.placeholder =
+        "Message # Global Room on UDP Stream 0...";
+    }
+  }
+
+  function buildDeliveryStateBadge(deliveryStateValue) {
+    const normalizedState = String(deliveryStateValue || "delivered").toLowerCase();
+    const badgeElement = document.createElement("span");
+    badgeElement.className = `delivery-state-badge delivery-state-${normalizedState}`;
+    badgeElement.textContent = DELIVERY_STATE_LABELS[normalizedState] || "Delivered";
+    return badgeElement;
+  }
+
+  function renderConversationMessages(shouldScrollToBottom) {
+    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    const activeMessages =
+      workspaceState.activeThread.scope === "direct" &&
+      workspaceState.activeThread.otherUsername
+        ? workspaceState.directMessagesByUsername[
+            workspaceState.activeThread.otherUsername
+          ] || []
+        : workspaceState.globalRoomMessages;
+
+    messageListElement.textContent = "";
+
+    if (!activeMessages.length) {
+      const emptyCardElement = document.createElement("div");
+      emptyCardElement.className = "conversation-empty-state";
+
+      const titleElement = document.createElement("h3");
+      titleElement.className = "empty-state-title";
+      const descriptionElement = document.createElement("p");
+      descriptionElement.className = "empty-state-description";
+
+      if (
+        workspaceState.activeThread.scope === "direct" &&
+        workspaceState.activeThread.otherUsername
+      ) {
+        titleElement.textContent =
+          `Direct Messages with @${workspaceState.activeThread.otherUsername}`;
+        descriptionElement.textContent =
+          "Messages here are encrypted per Session with AES-256-GCM and routed privately over UDP Stream 1.";
+      } else {
+        titleElement.textContent = "Welcome to # Global Room";
+        descriptionElement.textContent =
+          "Broadcast messages travel over reliable multi-stream UDP Stream 0 with 64-bit SACK and CUBIC congestion control.";
+      }
+
+      emptyCardElement.appendChild(titleElement);
+      emptyCardElement.appendChild(descriptionElement);
+      messageListElement.appendChild(emptyCardElement);
+      return;
+    }
+
+    activeMessages.forEach((messageRecord) => {
+      const isSelfSender = messageRecord.sender_username === activeUsername;
+      const rowElement = document.createElement("article");
+      rowElement.className = isSelfSender ? "message-row message-row-self" : "message-row";
+      rowElement.dataset.messageId = String(messageRecord.message_id || "");
+
+      const avatarElement = document.createElement("div");
+      avatarElement.className = "user-avatar user-avatar-small";
+      avatarElement.setAttribute("aria-hidden", "true");
+      avatarElement.textContent = computeUserInitials(messageRecord.sender_username);
+      if (isSelfSender) {
+        avatarElement.classList.add("user-avatar-self");
+      } else {
+        const avatarColors = selectAvatarColors(messageRecord.sender_username);
+        avatarElement.style.backgroundColor = avatarColors.background;
+        avatarElement.style.borderColor = avatarColors.border;
+        avatarElement.style.color = avatarColors.foreground;
+      }
+
+      const bubbleElement = document.createElement("div");
+      bubbleElement.className = "message-bubble";
+
+      const headerRowElement = document.createElement("div");
+      headerRowElement.className = "message-header-row";
+
+      const senderElement = document.createElement("span");
+      senderElement.className = "message-sender";
+      senderElement.textContent = isSelfSender
+        ? `${messageRecord.sender_username} (You)`
+        : messageRecord.sender_username;
+
+      const timestampElement = document.createElement("time");
+      timestampElement.className = "message-timestamp mono-text";
+      timestampElement.dateTime = String(messageRecord.sent_at_iso || "");
+      timestampElement.textContent = formatMessageTimestamp(messageRecord.sent_at_iso);
+
+      headerRowElement.appendChild(senderElement);
+      headerRowElement.appendChild(timestampElement);
+      headerRowElement.appendChild(buildDeliveryStateBadge(messageRecord.delivery_state));
+
+      const bodyParagraphElement = document.createElement("p");
+      bodyParagraphElement.className = "message-body";
+      bodyParagraphElement.textContent = String(messageRecord.body || "");
+
+      bubbleElement.appendChild(headerRowElement);
+      bubbleElement.appendChild(bodyParagraphElement);
+
+      rowElement.appendChild(avatarElement);
+      rowElement.appendChild(bubbleElement);
+      messageListElement.appendChild(rowElement);
+    });
+
+    if (shouldScrollToBottom) {
+      conversationFeedElement.scrollTop = conversationFeedElement.scrollHeight;
+    }
   }
 
   function renderWorkspaceView() {
@@ -207,7 +655,10 @@
     metricLocalUdpElement.textContent =
       `${activeSession.local_ip_address}:${activeSession.local_data_plane_udp_port}`;
 
+    renderActiveThreadHeaderAndComposer();
+    renderThreadNavigation();
     renderOnlineUsersList();
+    renderConversationMessages(true);
   }
 
   function applyStateSnapshot(snapshotPayload) {
@@ -218,10 +669,96 @@
     workspaceState.isConnected = Boolean(snapshotPayload.is_connected);
     workspaceState.isEncrypted = Boolean(snapshotPayload.is_encrypted);
     workspaceState.session = snapshotPayload.session || null;
+    if (!workspaceState.isConnected) {
+      workspaceState.onlineUsers = [];
+      resetChatWorkspaceState();
+      renderWorkspaceView();
+      return;
+    }
     if (Array.isArray(snapshotPayload.online_users)) {
       workspaceState.onlineUsers = snapshotPayload.online_users;
     }
+    applyConversationHistory(
+      snapshotPayload.global_room_messages,
+      snapshotPayload.direct_messages
+    );
     renderWorkspaceView();
+  }
+
+  function handleLiveChatMessage(messageObject) {
+    if (!messageObject || typeof messageObject !== "object") {
+      return;
+    }
+    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    const isIncomingFromOtherUser = messageObject.sender_username !== activeUsername;
+
+    if (messageObject.scope === "direct") {
+      const otherUsername = resolveOtherUsernameForDirectMessage(messageObject);
+      if (!otherUsername) {
+        return;
+      }
+      ensureDirectUsernameRegistered(otherUsername);
+      const isNewlyAdded = upsertMessageInList(
+        workspaceState.directMessagesByUsername[otherUsername],
+        messageObject
+      );
+      if (
+        isNewlyAdded &&
+        isIncomingFromOtherUser &&
+        !isThreadCurrentlyActive("direct", otherUsername)
+      ) {
+        workspaceState.unreadCounts.direct[otherUsername] =
+          (workspaceState.unreadCounts.direct[otherUsername] || 0) + 1;
+      }
+      renderThreadNavigation();
+      renderOnlineUsersList();
+      if (isThreadCurrentlyActive("direct", otherUsername)) {
+        renderConversationMessages(true);
+      }
+      return;
+    }
+
+    const isNewlyAddedGlobal = upsertMessageInList(
+      workspaceState.globalRoomMessages,
+      messageObject
+    );
+    if (
+      isNewlyAddedGlobal &&
+      isIncomingFromOtherUser &&
+      !isThreadCurrentlyActive("global", null)
+    ) {
+      workspaceState.unreadCounts.global += 1;
+    }
+    renderThreadNavigation();
+    if (isThreadCurrentlyActive("global", null)) {
+      renderConversationMessages(true);
+    }
+  }
+
+  function handleMessageDeliveryUpdate(deliveryPayload) {
+    if (!deliveryPayload || !deliveryPayload.message_id) {
+      return;
+    }
+    const updatedState = deliveryPayload.delivery_state || "delivered";
+    workspaceState.globalRoomMessages.forEach((messageRecord) => {
+      if (messageRecord.message_id === deliveryPayload.message_id) {
+        messageRecord.delivery_state = selectMonotonicDeliveryState(
+          messageRecord.delivery_state,
+          updatedState
+        );
+      }
+    });
+    Object.values(workspaceState.directMessagesByUsername).forEach((threadMessages) => {
+      threadMessages.forEach((messageRecord) => {
+        if (messageRecord.message_id === deliveryPayload.message_id) {
+          messageRecord.delivery_state = selectMonotonicDeliveryState(
+            messageRecord.delivery_state,
+            updatedState
+          );
+        }
+      });
+    });
+    renderConversationMessages(false);
   }
 
   function connectSseEventStream() {
@@ -247,18 +784,41 @@
       const connectedPayload = JSON.parse(streamEvent.data);
       showAuthErrorMessage("");
       showAuthNoticeMessage("");
+      resetChatWorkspaceState();
       workspaceState.isConnected = Boolean(connectedPayload.is_connected);
       workspaceState.isEncrypted = Boolean(connectedPayload.is_encrypted);
       workspaceState.session = connectedPayload.session || null;
       renderWorkspaceView();
     });
 
+    eventSource.addEventListener("history_sync", (streamEvent) => {
+      const historyPayload = JSON.parse(streamEvent.data);
+      applyConversationHistory(
+        historyPayload.global_room_messages,
+        historyPayload.direct_messages
+      );
+      renderThreadNavigation();
+      renderOnlineUsersList();
+      renderConversationMessages(true);
+    });
+
     eventSource.addEventListener("presence_update", (streamEvent) => {
       const presencePayload = JSON.parse(streamEvent.data);
       if (Array.isArray(presencePayload.online_users)) {
         workspaceState.onlineUsers = presencePayload.online_users;
+        renderThreadNavigation();
         renderOnlineUsersList();
       }
+    });
+
+    eventSource.addEventListener("chat_message", (streamEvent) => {
+      const chatPayload = JSON.parse(streamEvent.data);
+      handleLiveChatMessage(chatPayload.message);
+    });
+
+    eventSource.addEventListener("message_delivery", (streamEvent) => {
+      const deliveryPayload = JSON.parse(streamEvent.data);
+      handleMessageDeliveryUpdate(deliveryPayload);
     });
 
     eventSource.addEventListener("session_disconnected", (streamEvent) => {
@@ -268,6 +828,7 @@
       workspaceState.isEncrypted = false;
       workspaceState.session = null;
       workspaceState.onlineUsers = [];
+      resetChatWorkspaceState();
       passwordInputElement.value = "";
       renderWorkspaceView();
 
@@ -276,6 +837,75 @@
       }
     });
   }
+
+  async function submitOutgoingMessage() {
+    showComposerErrorMessage("");
+    const messageBody = messageBodyInputElement.value;
+    if (!messageBody.trim()) {
+      return;
+    }
+
+    const requestBody =
+      workspaceState.activeThread.scope === "direct" &&
+      workspaceState.activeThread.otherUsername
+        ? {
+            scope: "direct",
+            recipient_username: workspaceState.activeThread.otherUsername,
+            body: messageBody,
+          }
+        : {
+            scope: "global",
+            body: messageBody,
+          };
+
+    sendMessageButtonElement.disabled = true;
+    try {
+      const sendResponse = await fetch("/api/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestBody),
+      });
+      const responsePayload = await sendResponse.json();
+      if (!sendResponse.ok || !responsePayload.ok) {
+        showComposerErrorMessage(
+          responsePayload.message || "Unable to dispatch chat message."
+        );
+        return;
+      }
+
+      messageBodyInputElement.value = "";
+      messageBodyInputElement.style.height = "";
+      if (responsePayload.message) {
+        handleLiveChatMessage(responsePayload.message);
+      }
+    } catch (_sendError) {
+      showComposerErrorMessage("Local UI Bridge is unreachable.");
+    } finally {
+      sendMessageButtonElement.disabled = false;
+      messageBodyInputElement.focus();
+    }
+  }
+
+  globalRoomThreadButtonElement.addEventListener("click", () => {
+    selectConversationThread("global", null);
+  });
+
+  messageComposerFormElement.addEventListener("submit", async (submitEvent) => {
+    submitEvent.preventDefault();
+    await submitOutgoingMessage();
+  });
+
+  messageBodyInputElement.addEventListener("keydown", async (keyboardEvent) => {
+    if (keyboardEvent.key === "Enter" && !keyboardEvent.shiftKey) {
+      keyboardEvent.preventDefault();
+      await submitOutgoingMessage();
+    }
+  });
+
+  messageBodyInputElement.addEventListener("input", () => {
+    messageBodyInputElement.style.height = "auto";
+    messageBodyInputElement.style.height = `${Math.min(messageBodyInputElement.scrollHeight, 128)}px`;
+  });
 
   connectFormElement.addEventListener("submit", async (submitEvent) => {
     submitEvent.preventDefault();

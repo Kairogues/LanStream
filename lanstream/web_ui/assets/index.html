@@ -85,7 +85,7 @@
 
     <!-- Authenticated Workspace View -->
     <section id="workspace-view" class="workspace-grid" aria-label="LanStream Workspace" hidden>
-      <aside class="workspace-sidebar" aria-label="Session and Online Users">
+      <aside class="workspace-sidebar" aria-label="Session, Conversations, and Online Users">
         <div class="sidebar-top">
           <div class="sidebar-brand-row">
             <div class="brand-lockup brand-lockup-compact">
@@ -131,12 +131,39 @@
           </div>
         </div>
 
-        <div class="sidebar-section-header">
-          <h2 class="sidebar-section-title">Online Users</h2>
-          <span id="online-users-count" class="count-pill mono-text">0</span>
-        </div>
+        <div class="sidebar-scroll-region">
+          <div class="sidebar-section-header">
+            <h2 class="sidebar-section-title">Conversations</h2>
+          </div>
+          <div class="thread-list-container">
+            <button
+              id="global-room-thread-button"
+              type="button"
+              class="thread-item thread-item-active"
+            >
+              <span class="thread-hash-badge mono-text" aria-hidden="true">#</span>
+              <span class="thread-item-meta">
+                <span class="thread-item-name">Global Room</span>
+                <span class="thread-stream-caption mono-text">UDP Stream 0</span>
+              </span>
+              <span id="global-room-unread-badge" class="unread-badge mono-text" hidden>0</span>
+            </button>
+          </div>
 
-        <ul id="online-users-list" class="online-users-list" aria-live="polite"></ul>
+          <div id="direct-threads-section">
+            <div class="sidebar-section-header">
+              <h2 class="sidebar-section-title">Direct Messages</h2>
+              <span id="direct-threads-count" class="count-pill mono-text">0</span>
+            </div>
+            <ul id="direct-threads-list" class="direct-threads-list" aria-label="Direct Message Threads"></ul>
+          </div>
+
+          <div class="sidebar-section-header">
+            <h2 class="sidebar-section-title">Online Users</h2>
+            <span id="online-users-count" class="count-pill mono-text">0</span>
+          </div>
+          <ul id="online-users-list" class="online-users-list" aria-live="polite"></ul>
+        </div>
 
         <footer class="sidebar-footer">
           <button id="disconnect-button" type="button" class="disconnect-button">
@@ -153,53 +180,61 @@
       <main class="workspace-main">
         <header class="workspace-topbar">
           <div class="topbar-title-group">
-            <h2 class="topbar-title">Active Session Overview</h2>
+            <h2 id="active-thread-title" class="topbar-title"># Global Room</h2>
+            <span id="active-stream-pill" class="stream-route-pill mono-text">Stream 0 · Broadcast</span>
             <span class="topbar-separator" aria-hidden="true">/</span>
             <span id="connected-server-endpoint" class="topbar-endpoint mono-text">127.0.0.1:9000</span>
           </div>
           <div class="topbar-telemetry-pills">
             <span class="telemetry-pill">
-              <span class="telemetry-pill-label">Control Plane</span>
+              <span class="telemetry-pill-label">Session</span>
+              <code id="metric-session-id" class="mono-text">#0</code>
+            </span>
+            <span class="telemetry-pill">
+              <span class="telemetry-pill-label">Local UDP</span>
+              <code id="metric-local-udp" class="mono-text">127.0.0.1:0</code>
+            </span>
+            <span class="telemetry-pill">
+              <span class="telemetry-pill-label">Online</span>
+              <code id="metric-online-count" class="mono-text">0</code>
+            </span>
+            <span class="telemetry-pill">
+              <span class="telemetry-pill-label">Control</span>
               <code id="control-plane-port-value" class="mono-text">TCP</code>
             </span>
             <span class="telemetry-pill">
-              <span class="telemetry-pill-label">Data Plane</span>
+              <span class="telemetry-pill-label">Data</span>
               <code id="server-udp-port-value" class="mono-text">UDP</code>
             </span>
           </div>
         </header>
 
-        <div class="workspace-stage">
-          <div class="session-metrics-grid">
-            <article class="metric-card">
-              <span class="metric-label">Session ID</span>
-              <strong id="metric-session-id" class="metric-value mono-text">#0</strong>
-              <span class="metric-caption">Authenticated Control Plane binding</span>
-            </article>
-            <article class="metric-card">
-              <span class="metric-label">Local UDP Endpoint</span>
-              <strong id="metric-local-udp" class="metric-value mono-text">127.0.0.1:0</strong>
-              <span class="metric-caption">Registered Data Plane socket</span>
-            </article>
-            <article class="metric-card">
-              <span class="metric-label">Online Users</span>
-              <strong id="metric-online-count" class="metric-value mono-text">0</strong>
-              <span class="metric-caption">Synchronized live via SSE</span>
-            </article>
-            <article class="metric-card">
-              <span class="metric-label">Session Encryption</span>
-              <strong class="metric-value metric-value-emerald">X25519 + GCM</strong>
-              <span class="metric-caption">Per-Session HKDF-SHA256 key</span>
-            </article>
-          </div>
+        <section id="conversation-feed" class="conversation-feed" aria-label="Conversation Messages">
+          <div id="message-list" class="message-list" role="log" aria-live="polite"></div>
+        </section>
 
-          <section class="presence-stage-card">
-            <h3 class="stage-card-title">Connected to LanStream Server</h3>
-            <p class="stage-card-description">
-              Your encrypted TCP <strong>Control Plane</strong> Session is active and receiving live presence broadcasts through the local raw-socket HTTP/1.1 <strong>UI Bridge</strong>. Open another <strong>Client</strong> on a separate localhost port to observe real-time joins and disconnects side by side.
-            </p>
-          </section>
-        </div>
+        <footer class="workspace-composer">
+          <div id="composer-error-banner" class="composer-error-banner" role="alert" hidden></div>
+          <form id="message-composer-form" class="composer-form" novalidate>
+            <label for="message-body-input" class="visually-hidden">Message Body</label>
+            <textarea
+              id="message-body-input"
+              name="body"
+              rows="1"
+              class="composer-textarea"
+              placeholder="Message # Global Room (Enter to send, Shift+Enter for new line)..."
+              maxlength="4000"
+              required
+            ></textarea>
+            <button id="send-message-button" type="submit" class="send-message-button">
+              <span>Send</span>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="22" y1="2" x2="11" y2="13"></line>
+                <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+              </svg>
+            </button>
+          </form>
+        </footer>
       </main>
     </section>
   </div>

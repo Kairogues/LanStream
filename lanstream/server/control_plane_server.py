@@ -1,4 +1,4 @@
-"""Explicit raw-socket asyncio TCP Control Plane listener and Session coordinator."""
+"""Explicit raw-socket asyncio TCP Control Plane listener and UDP Data Plane router."""
 
 from __future__ import annotations
 
@@ -8,11 +8,16 @@ import socket
 from types import TracebackType
 
 from lanstream.protocol import (
+    DIRECT_MESSAGE_STREAM_ID,
+    GLOBAL_ROOM_STREAM_ID,
     PROTOCOL_VERSION,
     STANDARD_CONTROL_PLANE_ERROR_MESSAGES,
+    ChatMessageRecord,
+    ChatScope,
     ControlPlaneErrorCode,
     ControlPlaneFrameBuffer,
     ControlPlaneMessageType,
+    DataPlanePacketError,
     DisconnectReason,
     OnlineUserPresence,
     ProtocolFrameError,
@@ -20,6 +25,7 @@ from lanstream.protocol import (
     decode_control_plane_frame_payload,
     encode_encrypted_control_plane_frame,
     encode_plaintext_control_plane_frame,
+    parse_raw_data_plane_datagram,
     validate_disconnect_payload,
     validate_username,
     validate_wire_port_number,
@@ -33,9 +39,16 @@ from lanstream.security import (
 from lanstream.server.configuration import ServerConfiguration
 from lanstream.server.session_registry import ActiveSession, SessionRegistry
 from lanstream.server.storage import InvalidUserPasswordError, ServerStorage
+from lanstream.transport import (
+    DataPlaneSessionLink,
+    DeliveredStreamMessage,
+    disable_windows_udp_connection_reset,
+)
 
 SERVER_LISTEN_BACKLOG_COUNT: int = 128
 SOCKET_READ_CHUNK_SIZE_BYTES: int = 16_384
+MAXIMUM_UDP_DATAGRAM_BUFFER_BYTES: int = 65_535
+SHUTDOWN_PERSISTENCE_DRAIN_TIMEOUT_SECONDS: float = 2.0
 
 
 @dataclass
@@ -95,7 +108,7 @@ class _PendingControlPlaneChannel:
 
 
 class LanStreamServer:
-    """Central LanStream Server managing Control Plane TCP connections and Sessions."""
+    """Central LanStream Server managing Control Plane TCP connections and UDP Data Plane Streams."""
 
     def __init__(
         self,
@@ -117,10 +130,18 @@ class LanStreamServer:
         self._server_storage: ServerStorage = ServerStorage(
             server_configuration.server_storage_directory,
             should_reset_storage=server_configuration.should_reset_storage,
+            maximum_history_messages_per_thread_count=(
+                server_configuration.maximum_history_messages_per_thread_count
+            ),
         )
         self._session_registry: SessionRegistry = SessionRegistry()
         self._presence_broadcast_lock: asyncio.Lock = asyncio.Lock()
+        self._inbound_chat_routing_queue: asyncio.Queue[
+            tuple[ActiveSession, ChatMessageRecord]
+        ] = asyncio.Queue()
         self._accept_loop_task: asyncio.Task[None] | None = None
+        self._data_plane_receive_loop_task: asyncio.Task[None] | None = None
+        self._chat_routing_worker_task: asyncio.Task[None] | None = None
         self._client_handler_tasks: set[asyncio.Task[None]] = set()
         self._connected_client_sockets: set[socket.socket] = set()
         self._is_running: bool = False
@@ -170,7 +191,7 @@ class LanStreamServer:
         await self.stop()
 
     async def start(self) -> None:
-        """Bind explicit raw TCP/UDP sockets and start the non-blocking accept loop."""
+        """Bind explicit raw TCP/UDP sockets and start non-blocking Control/Data Plane loops."""
         if self._is_running:
             return
         self._is_stopping = False
@@ -194,9 +215,11 @@ class LanStreamServer:
         if self._injected_data_plane_udp_socket is not None:
             udp_data_plane_socket = self._injected_data_plane_udp_socket
             udp_data_plane_socket.setblocking(False)
+            disable_windows_udp_connection_reset(udp_data_plane_socket)
         else:
             udp_data_plane_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             udp_data_plane_socket.setblocking(False)
+            disable_windows_udp_connection_reset(udp_data_plane_socket)
             udp_data_plane_socket.bind(
                 (
                     self._server_configuration.bind_address,
@@ -212,9 +235,15 @@ class LanStreamServer:
 
         event_loop = asyncio.get_running_loop()
         self._accept_loop_task = event_loop.create_task(self._run_accept_loop())
+        self._data_plane_receive_loop_task = event_loop.create_task(
+            self._run_data_plane_receive_loop()
+        )
+        self._chat_routing_worker_task = event_loop.create_task(
+            self._run_chat_routing_worker()
+        )
 
     async def stop(self) -> None:
-        """Stop accepting connections, notify active Sessions, and close raw sockets."""
+        """Stop accepting connections, flush acknowledged chat history, and close raw sockets."""
         if not self._is_running:
             return
         self._is_stopping = True
@@ -225,9 +254,34 @@ class LanStreamServer:
             await asyncio.gather(self._accept_loop_task, return_exceptions=True)
             self._accept_loop_task = None
 
+        if self._data_plane_receive_loop_task is not None:
+            self._data_plane_receive_loop_task.cancel()
+            await asyncio.gather(
+                self._data_plane_receive_loop_task,
+                return_exceptions=True,
+            )
+            self._data_plane_receive_loop_task = None
+
+        # Drain any already-acknowledged inbound chat messages so Server Storage is durable.
+        if not self._inbound_chat_routing_queue.empty():
+            try:
+                await asyncio.wait_for(
+                    self._inbound_chat_routing_queue.join(),
+                    timeout=SHUTDOWN_PERSISTENCE_DRAIN_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                pass
+
+        if self._chat_routing_worker_task is not None:
+            self._chat_routing_worker_task.cancel()
+            await asyncio.gather(self._chat_routing_worker_task, return_exceptions=True)
+            self._chat_routing_worker_task = None
+
         event_loop = asyncio.get_running_loop()
         active_sessions = self._session_registry.list_active_sessions()
         for active_session in active_sessions:
+            if active_session.data_plane_link is not None:
+                await active_session.data_plane_link.stop()
             await active_session.send_encrypted_frame(
                 event_loop=event_loop,
                 message_type=ControlPlaneMessageType.DISCONNECT,
@@ -298,6 +352,121 @@ class LanStreamServer:
             self._client_handler_tasks.add(handler_task)
             handler_task.add_done_callback(self._client_handler_tasks.discard)
 
+    async def _run_data_plane_receive_loop(self) -> None:
+        """Continuously read encrypted UDP Data Plane datagrams and dispatch by session_id."""
+        event_loop = asyncio.get_running_loop()
+        udp_data_plane_socket = self._data_plane_udp_socket
+        if udp_data_plane_socket is None:
+            return
+
+        while self._is_running:
+            try:
+                raw_datagram_bytes, _ = await event_loop.sock_recvfrom(
+                    udp_data_plane_socket,
+                    MAXIMUM_UDP_DATAGRAM_BUFFER_BYTES,
+                )
+            except asyncio.CancelledError:
+                raise
+            except (ConnectionResetError, OSError):
+                if not self._is_running:
+                    break
+                continue
+
+            try:
+                raw_datagram = parse_raw_data_plane_datagram(raw_datagram_bytes)
+            except DataPlanePacketError:
+                continue
+
+            target_session = self._session_registry.get_session_by_id(
+                raw_datagram.header.session_id
+            )
+            if target_session is None or target_session.data_plane_link is None:
+                continue
+
+            target_session.data_plane_link.receive_parsed_raw_datagram(raw_datagram)
+
+    def _handle_delivered_session_stream_message(
+        self,
+        source_session: ActiveSession,
+        delivered_message: DeliveredStreamMessage,
+    ) -> None:
+        """Validate a reassembled UDP Stream 0/1 chat payload and enqueue FIFO routing."""
+        if delivered_message.stream_id not in (
+            GLOBAL_ROOM_STREAM_ID,
+            DIRECT_MESSAGE_STREAM_ID,
+        ):
+            return
+
+        try:
+            chat_message = ChatMessageRecord.from_wire_json_bytes(
+                delivered_message.payload_bytes
+            )
+        except DataPlanePacketError:
+            return
+
+        if chat_message.sender_username != source_session.username:
+            return
+        if (
+            delivered_message.stream_id == GLOBAL_ROOM_STREAM_ID
+            and chat_message.scope != ChatScope.GLOBAL
+        ):
+            return
+        if delivered_message.stream_id == DIRECT_MESSAGE_STREAM_ID and (
+            chat_message.scope != ChatScope.DIRECT
+            or chat_message.recipient_username == source_session.username
+        ):
+            return
+
+        self._inbound_chat_routing_queue.put_nowait((source_session, chat_message))
+
+    async def _run_chat_routing_worker(self) -> None:
+        """Persist validated chat messages in FIFO order and forward over recipient UDP Streams."""
+        while True:
+            try:
+                source_session, chat_message = (
+                    await self._inbound_chat_routing_queue.get()
+                )
+            except asyncio.CancelledError:
+                raise
+
+            try:
+                is_newly_persisted = await self._server_storage.append_chat_message(
+                    chat_message
+                )
+                if not is_newly_persisted or not self._is_running:
+                    continue
+
+                wire_json_bytes = chat_message.to_wire_json_bytes()
+                if chat_message.scope == ChatScope.GLOBAL:
+                    for recipient_session in self._session_registry.list_active_sessions():
+                        if (
+                            recipient_session.session_id == source_session.session_id
+                            or recipient_session.data_plane_link is None
+                        ):
+                            continue
+                        recipient_session.data_plane_link.enqueue_reliable_message(
+                            stream_id=GLOBAL_ROOM_STREAM_ID,
+                            payload_bytes=wire_json_bytes,
+                        )
+                else:
+                    assert chat_message.recipient_username is not None
+                    recipient_session = self._session_registry.get_session_by_username(
+                        chat_message.recipient_username
+                    )
+                    if (
+                        recipient_session is not None
+                        and recipient_session.session_id != source_session.session_id
+                        and recipient_session.data_plane_link is not None
+                    ):
+                        recipient_session.data_plane_link.enqueue_reliable_message(
+                            stream_id=DIRECT_MESSAGE_STREAM_ID,
+                            payload_bytes=wire_json_bytes,
+                        )
+            except OSError:
+                pass
+            finally:
+                self._inbound_chat_routing_queue.task_done()
+
     async def _handle_client_connection(
         self,
         client_socket: socket.socket,
@@ -344,6 +513,8 @@ class LanStreamServer:
         finally:
             removed_session: ActiveSession | None = None
             if active_session is not None:
+                if active_session.data_plane_link is not None:
+                    await active_session.data_plane_link.stop()
                 removed_session = self._session_registry.remove_session(
                     active_session.session_id
                 )
@@ -445,7 +616,7 @@ class LanStreamServer:
     ) -> ActiveSession | None:
         """Process encrypted AUTH_REQUEST and bind a newly authenticated ActiveSession."""
         session_cipher = pending_channel.session_cipher
-        if session_cipher is None:
+        if session_cipher is None or self._data_plane_udp_socket is None:
             return None
 
         try:
@@ -458,7 +629,6 @@ class LanStreamServer:
                 session_cipher=session_cipher,
             )
         except CryptographicVerificationError:
-            # Discard tampered ciphertext or header AAD without mutating state.
             return None
         except ProtocolFrameError:
             await pending_channel.send_encrypted_error(ControlPlaneErrorCode.PROTOCOL_ERROR)
@@ -522,16 +692,44 @@ class LanStreamServer:
                 session_cipher=session_cipher,
             )
 
+        session_data_plane_link = DataPlaneSessionLink(
+            session_id=active_session.session_id,
+            session_cipher=session_cipher,
+            udp_socket=self._data_plane_udp_socket,
+            remote_udp_address=(
+                active_session.client_ip_address,
+                active_session.data_plane_udp_port,
+            ),
+            on_message_delivered=lambda delivered_message, bound_session=active_session: (
+                self._handle_delivered_session_stream_message(
+                    bound_session,
+                    delivered_message,
+                )
+            ),
+        )
+        active_session.data_plane_link = session_data_plane_link
         try:
+            await session_data_plane_link.start()
             await active_session.send_authentication_response(
                 event_loop=pending_channel.event_loop,
                 registration_status=registration_status,
             )
+            history_sync_payload = (
+                self._server_storage.build_history_sync_payload_for_user(
+                    active_session.username
+                )
+            )
+            await active_session.send_encrypted_frame(
+                event_loop=pending_channel.event_loop,
+                message_type=ControlPlaneMessageType.HISTORY_SYNC,
+                payload_dictionary=history_sync_payload,
+            )
+            await self._broadcast_presence_update()
         except BaseException:
+            await session_data_plane_link.stop()
             self._session_registry.remove_session(active_session.session_id)
             raise
 
-        await self._broadcast_presence_update()
         return active_session
 
     async def _broadcast_presence_update(self) -> None:

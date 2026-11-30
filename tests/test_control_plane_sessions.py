@@ -552,9 +552,9 @@ def test_tampered_aad_header_or_ciphertext_and_protocol_violations_are_rejected(
                     post_authentication_socket,
                     valid_authentication_bytes,
                 )
-                # Drain AUTH_RESPONSE and initial PRESENCE_UPDATE.
+                # Drain AUTH_RESPONSE, initial HISTORY_SYNC, and initial PRESENCE_UPDATE.
                 received_message_types: list[ControlPlaneMessageType] = []
-                while len(received_message_types) < 2:
+                while len(received_message_types) < 3:
                     next_frame = post_authentication_buffer.pop_next_raw_frame()
                     if next_frame is None:
                         chunk_bytes = await event_loop.sock_recv(

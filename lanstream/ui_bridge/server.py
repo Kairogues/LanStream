@@ -11,9 +11,11 @@ from typing import Protocol
 
 from lanstream.protocol import (
     DEFAULT_CONTROL_PLANE_PORT,
+    MAXIMUM_CHAT_MESSAGE_CHARACTER_COUNT,
     MAXIMUM_VALID_NETWORK_PORT,
     MINIMUM_VALID_NETWORK_PORT,
     STANDARD_CONTROL_PLANE_ERROR_MESSAGES,
+    ChatScope,
     ControlPlaneErrorCode,
     OnlineUserPresence,
     validate_username,
@@ -50,6 +52,7 @@ CLIENT_ERROR_HTTP_STATUS_TABLE: dict[str, int] = {
     str(ControlPlaneErrorCode.INVALID_PASSWORD): 401,
     str(ControlPlaneErrorCode.USERNAME_ALREADY_ACTIVE): 409,
     str(ControlPlaneErrorCode.INVALID_USERNAME): 400,
+    "NOT_CONNECTED": 409,
     "SERVER_UNREACHABLE": 503,
     "CONTROL_PLANE_ERROR": 502,
 }
@@ -64,8 +67,14 @@ class UiBridgeSessionSnapshotProtocol(Protocol):
     def to_dictionary(self) -> dict[str, object]: ...
 
 
+class UiBridgeChatMessageProtocol(Protocol):
+    """Structural protocol for a Client chat message record."""
+
+    def to_dictionary(self) -> dict[str, object]: ...
+
+
 class UiBridgeSessionEventProtocol(Protocol):
-    """Structural protocol for a real-time Client Session or presence event."""
+    """Structural protocol for a real-time Client Session, presence, or chat event."""
 
     @property
     def event_type(self) -> str: ...
@@ -86,6 +95,14 @@ class UiBridgeClientProtocol(Protocol):
     @property
     def online_users(self) -> tuple[OnlineUserPresence, ...]: ...
 
+    @property
+    def global_room_messages(self) -> tuple[UiBridgeChatMessageProtocol, ...]: ...
+
+    @property
+    def direct_messages_by_username(
+        self,
+    ) -> dict[str, tuple[UiBridgeChatMessageProtocol, ...]]: ...
+
     async def connect_and_authenticate(
         self,
         server_host: str,
@@ -93,6 +110,14 @@ class UiBridgeClientProtocol(Protocol):
         username: str,
         password: str,
     ) -> UiBridgeSessionSnapshotProtocol: ...
+
+    def start_global_message(self, body: str) -> UiBridgeChatMessageProtocol: ...
+
+    def start_direct_message(
+        self,
+        recipient_username: str,
+        body: str,
+    ) -> UiBridgeChatMessageProtocol: ...
 
     async def disconnect(self) -> None: ...
 
@@ -214,7 +239,7 @@ class UiBridgeServer:
         await self.stop()
 
     def build_state_snapshot_dictionary(self) -> dict[str, object]:
-        """Return the current Client Session, presence, and default Server configuration."""
+        """Return the current Client Session, presence, chat threads, and defaults."""
         active_session_snapshot = self._client.session_snapshot
         return {
             "is_connected": self._client.is_connected,
@@ -230,6 +255,19 @@ class UiBridgeServer:
                 presence_entry.to_dictionary()
                 for presence_entry in self._client.online_users
             ],
+            "global_room_messages": [
+                message_record.to_dictionary()
+                for message_record in self._client.global_room_messages
+            ],
+            "direct_messages": {
+                other_username: [
+                    message_record.to_dictionary()
+                    for message_record in thread_messages
+                ]
+                for other_username, thread_messages in (
+                    self._client.direct_messages_by_username.items()
+                )
+            },
             "defaults": {
                 "server_host": self._default_server_host,
                 "server_control_plane_port": self._default_server_control_plane_port,
@@ -301,7 +339,13 @@ class UiBridgeServer:
                 )
             except OSError:
                 pass
-        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, TimeoutError, OSError):
+        except (
+            asyncio.CancelledError,
+            ConnectionResetError,
+            BrokenPipeError,
+            TimeoutError,
+            OSError,
+        ):
             pass
         finally:
             self._open_client_sockets.discard(client_http_socket)
@@ -379,6 +423,14 @@ class UiBridgeServer:
                     route_path="/api/disconnect",
                 )
             return await self._handle_disconnect_request()
+
+        if http_request.path == "/api/messages":
+            if http_request.method != "POST":
+                return self._build_method_not_allowed_response(
+                    allowed_method="POST",
+                    route_path="/api/messages",
+                )
+            return self._handle_send_message_request(http_request)
 
         return build_json_http_response(
             404,
@@ -467,18 +519,11 @@ class UiBridgeServer:
                     password=raw_password,
                 )
             except Exception as connect_error:
-                error_code = getattr(connect_error, "error_code", None)
-                error_message = getattr(connect_error, "error_message", None)
-                if isinstance(error_code, str) and isinstance(error_message, str):
-                    status_code = CLIENT_ERROR_HTTP_STATUS_TABLE.get(error_code, 400)
-                    return build_json_http_response(
-                        status_code,
-                        {
-                            "ok": False,
-                            "error_code": error_code,
-                            "message": error_message,
-                        },
-                    )
+                mapped_error_response = self._map_client_exception_to_http_response(
+                    connect_error
+                )
+                if mapped_error_response is not None:
+                    return mapped_error_response
                 raise
 
         # Omit online_users here so a slower HTTP response cannot overwrite a fresher SSE presence_update.
@@ -504,8 +549,140 @@ class UiBridgeServer:
                 "is_encrypted": False,
                 "session": None,
                 "online_users": [],
+                "global_room_messages": [],
+                "direct_messages": {},
             },
         )
+
+    def _handle_send_message_request(self, http_request: HttpRequest) -> HttpResponse:
+        """Validate and dispatch a Global Room (`Stream 0`) or Direct Message (`Stream 1`)."""
+        request_payload = self._decode_json_request_object(http_request.body_bytes)
+        if request_payload is None:
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "INVALID_REQUEST",
+                    "message": "Request body must be a valid UTF-8 JSON object.",
+                },
+            )
+
+        if not self._client.is_connected:
+            return build_json_http_response(
+                409,
+                {
+                    "ok": False,
+                    "error_code": "NOT_CONNECTED",
+                    "message": "Connect to a LanStream Server before sending messages.",
+                },
+            )
+
+        raw_scope = request_payload.get("scope")
+        if not isinstance(raw_scope, str):
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "INVALID_MESSAGE_SCOPE",
+                    "message": "Message scope must be 'global' or 'direct'.",
+                },
+            )
+        try:
+            parsed_scope = ChatScope(raw_scope)
+        except ValueError:
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "INVALID_MESSAGE_SCOPE",
+                    "message": "Message scope must be 'global' or 'direct'.",
+                },
+            )
+
+        raw_body = request_payload.get("body")
+        if not isinstance(raw_body, str) or len(raw_body.strip()) == 0:
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "EMPTY_MESSAGE_BODY",
+                    "message": "Enter a non-empty message before sending.",
+                },
+            )
+        if len(raw_body) > MAXIMUM_CHAT_MESSAGE_CHARACTER_COUNT:
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "MESSAGE_TOO_LONG",
+                    "message": (
+                        "Message exceeds maximum length of "
+                        f"{MAXIMUM_CHAT_MESSAGE_CHARACTER_COUNT} characters."
+                    ),
+                },
+            )
+
+        try:
+            if parsed_scope == ChatScope.GLOBAL:
+                dispatched_message = self._client.start_global_message(raw_body)
+            else:
+                raw_recipient = request_payload.get("recipient_username")
+                if not isinstance(raw_recipient, str):
+                    return build_json_http_response(
+                        400,
+                        {
+                            "ok": False,
+                            "error_code": "INVALID_RECIPIENT",
+                            "message": "Select a valid recipient User for Direct Messages.",
+                        },
+                    )
+                dispatched_message = self._client.start_direct_message(
+                    raw_recipient.strip(),
+                    raw_body,
+                )
+        except ValueError as validation_error:
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "INVALID_MESSAGE_PARAMETERS",
+                    "message": str(validation_error),
+                },
+            )
+        except Exception as send_error:
+            mapped_error_response = self._map_client_exception_to_http_response(
+                send_error
+            )
+            if mapped_error_response is not None:
+                return mapped_error_response
+            raise
+
+        return build_json_http_response(
+            200,
+            {
+                "ok": True,
+                "message": dispatched_message.to_dictionary(),
+            },
+        )
+
+    @staticmethod
+    def _map_client_exception_to_http_response(
+        client_error: Exception,
+    ) -> HttpResponse | None:
+        """Convert a structured Client error carrying error_code/error_message into JSON HTTP."""
+        error_code = getattr(client_error, "error_code", None)
+        error_message = getattr(client_error, "error_message", None)
+        if isinstance(error_code, str) and isinstance(error_message, str):
+            status_code = CLIENT_ERROR_HTTP_STATUS_TABLE.get(error_code, 400)
+            return build_json_http_response(
+                status_code,
+                {
+                    "ok": False,
+                    "error_code": error_code,
+                    "message": error_message,
+                },
+            )
+        return None
 
     def _load_static_asset_response(
         self,
@@ -534,7 +711,7 @@ class UiBridgeServer:
         event_loop: asyncio.AbstractEventLoop,
         client_http_socket: socket.socket,
     ) -> None:
-        """Stream real-time Client Session and presence events over raw HTTP/1.1 SSE."""
+        """Stream real-time Client Session, presence, and chat events over raw HTTP/1.1 SSE."""
         subscriber_queue = self._client.subscribe_client_events()
         browser_disconnect_task: asyncio.Task[bytes] | None = None
         next_event_task: asyncio.Task[UiBridgeSessionEventProtocol] | None = None

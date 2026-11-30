@@ -13,6 +13,7 @@ from lanstream.protocol import (
 
 DEFAULT_SERVER_BIND_ADDRESS: str = "0.0.0.0"
 DEFAULT_SERVER_STORAGE_DIRECTORY: Path = Path("server_data")
+DEFAULT_MAXIMUM_HISTORY_MESSAGES_PER_THREAD_COUNT: int = 100
 
 
 @dataclass(frozen=True)
@@ -25,3 +26,6 @@ class ServerConfiguration:
     server_discovery_port: int = DEFAULT_SERVER_DISCOVERY_PORT
     server_storage_directory: Path = DEFAULT_SERVER_STORAGE_DIRECTORY
     should_reset_storage: bool = False
+    maximum_history_messages_per_thread_count: int = (
+        DEFAULT_MAXIMUM_HISTORY_MESSAGES_PER_THREAD_COUNT
+    )
