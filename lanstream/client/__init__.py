@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from lanstream.client.control_plane_client import (
+    ClientAuthenticationError,
+    ClientControlPlaneError,
+    ClientSessionSnapshot,
+    LanStreamClient,
+)
 from lanstream.client.entrypoint import (
     DEFAULT_DOWNLOAD_DIRECTORY,
     ClientConfiguration,
@@ -12,8 +18,12 @@ from lanstream.client.entrypoint import (
 )
 
 __all__: list[str] = [
+    "ClientAuthenticationError",
     "ClientConfiguration",
+    "ClientControlPlaneError",
+    "ClientSessionSnapshot",
     "DEFAULT_DOWNLOAD_DIRECTORY",
+    "LanStreamClient",
     "build_client_argument_parser",
     "parse_client_arguments",
     "run_client_cli",

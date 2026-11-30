@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import importlib
+import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPOSITORY_ROOT: Path = Path(__file__).resolve().parent.parent
@@ -123,21 +125,50 @@ def test_server_entrypoint_starts_cleanly_and_validates_arguments() -> None:
     assert "--storage-dir" in help_process.stdout
     assert "--reset" in help_process.stdout
 
-    startup_process = run_entrypoint_subprocess(
-        server_script_path,
-        "--host",
-        "127.0.0.1",
-        "--control-port",
-        "9100",
-        "--data-port",
-        "9101",
-        "--discovery-port",
-        "9102",
-    )
-    assert startup_process.returncode == 0
-    assert "LanStream Server" in startup_process.stdout
-    assert "127.0.0.1:9100" in startup_process.stdout
-    assert "127.0.0.1:9101" in startup_process.stdout
+    with tempfile.TemporaryDirectory() as temporary_directory_name:
+        storage_directory_path = Path(temporary_directory_name) / "server_data"
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as port_probe_socket:
+            port_probe_socket.bind(("127.0.0.1", 0))
+            ephemeral_control_port = int(port_probe_socket.getsockname()[1])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_probe_socket:
+            udp_probe_socket.bind(("127.0.0.1", 0))
+            ephemeral_data_port = int(udp_probe_socket.getsockname()[1])
+
+        server_process = subprocess.Popen(
+            [
+                sys.executable,
+                str(server_script_path),
+                "--host",
+                "127.0.0.1",
+                "--control-port",
+                str(ephemeral_control_port),
+                "--data-port",
+                str(ephemeral_data_port),
+                "--discovery-port",
+                "9102",
+                "--storage-dir",
+                str(storage_directory_path),
+            ],
+            cwd=REPOSITORY_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert server_process.stdout is not None
+            startup_banner_line = server_process.stdout.readline()
+            assert "LanStream Server" in startup_banner_line
+            assert f"127.0.0.1:{ephemeral_control_port}" in startup_banner_line
+            assert f"127.0.0.1:{ephemeral_data_port}" in startup_banner_line
+
+            with socket.create_connection(
+                ("127.0.0.1", ephemeral_control_port),
+                timeout=3.0,
+            ):
+                pass
+        finally:
+            server_process.terminate()
+            server_process.wait(timeout=5)
 
     invalid_port_process = run_entrypoint_subprocess(
         server_script_path,

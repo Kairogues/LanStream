@@ -1,0 +1,27 @@
+"""Immutable configuration contract for the central LanStream Server."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+from lanstream.protocol import (
+    DEFAULT_CONTROL_PLANE_PORT,
+    DEFAULT_DATA_PLANE_PORT,
+    DEFAULT_SERVER_DISCOVERY_PORT,
+)
+
+DEFAULT_SERVER_BIND_ADDRESS: str = "0.0.0.0"
+DEFAULT_SERVER_STORAGE_DIRECTORY: Path = Path("server_data")
+
+
+@dataclass(frozen=True)
+class ServerConfiguration:
+    """Immutable startup configuration for the central LanStream Server."""
+
+    bind_address: str = DEFAULT_SERVER_BIND_ADDRESS
+    control_plane_port: int = DEFAULT_CONTROL_PLANE_PORT
+    data_plane_port: int = DEFAULT_DATA_PLANE_PORT
+    server_discovery_port: int = DEFAULT_SERVER_DISCOVERY_PORT
+    server_storage_directory: Path = DEFAULT_SERVER_STORAGE_DIRECTORY
+    should_reset_storage: bool = False

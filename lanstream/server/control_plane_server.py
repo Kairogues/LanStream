@@ -1,0 +1,568 @@
+"""Explicit raw-socket asyncio TCP Control Plane listener and Session coordinator."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import socket
+from types import TracebackType
+
+from lanstream.protocol import (
+    PROTOCOL_VERSION,
+    STANDARD_CONTROL_PLANE_ERROR_MESSAGES,
+    ControlPlaneErrorCode,
+    ControlPlaneFrameBuffer,
+    ControlPlaneMessageType,
+    DisconnectReason,
+    OnlineUserPresence,
+    ProtocolFrameError,
+    RawControlPlaneFrame,
+    decode_control_plane_frame_payload,
+    encode_encrypted_control_plane_frame,
+    encode_plaintext_control_plane_frame,
+    validate_disconnect_payload,
+    validate_username,
+    validate_wire_port_number,
+    validate_wire_protocol_version,
+)
+from lanstream.security import (
+    AesGcmSessionCipher,
+    CryptographicVerificationError,
+    EphemeralX25519Handshake,
+)
+from lanstream.server.configuration import ServerConfiguration
+from lanstream.server.session_registry import ActiveSession, SessionRegistry
+from lanstream.server.storage import InvalidUserPasswordError, ServerStorage
+
+SERVER_LISTEN_BACKLOG_COUNT: int = 128
+SOCKET_READ_CHUNK_SIZE_BYTES: int = 16_384
+
+
+@dataclass
+class _PendingControlPlaneChannel:
+    """Pre-session Control Plane socket state bundling loop, socket, framing, and cipher."""
+
+    event_loop: asyncio.AbstractEventLoop
+    control_plane_socket: socket.socket
+    frame_buffer: ControlPlaneFrameBuffer
+    session_cipher: AesGcmSessionCipher | None = None
+
+    async def read_next_raw_frame(self) -> RawControlPlaneFrame | None:
+        """Read from control_plane_socket until a complete Control Plane frame or EOF arrives."""
+        while True:
+            buffered_frame = self.frame_buffer.pop_next_raw_frame()
+            if buffered_frame is not None:
+                return buffered_frame
+
+            received_bytes = await self.event_loop.sock_recv(
+                self.control_plane_socket,
+                SOCKET_READ_CHUNK_SIZE_BYTES,
+            )
+            if not received_bytes:
+                return None
+            self.frame_buffer.append_received_bytes(received_bytes)
+
+    async def send_plaintext_error(self, error_code: ControlPlaneErrorCode) -> None:
+        """Send an unencrypted pre-handshake ERROR frame while ignoring write failures."""
+        error_frame_bytes = encode_plaintext_control_plane_frame(
+            message_type=ControlPlaneMessageType.ERROR,
+            payload_dictionary={
+                "error_code": str(error_code),
+                "message": STANDARD_CONTROL_PLANE_ERROR_MESSAGES[error_code],
+            },
+        )
+        try:
+            await self.event_loop.sock_sendall(self.control_plane_socket, error_frame_bytes)
+        except OSError:
+            pass
+
+    async def send_encrypted_error(self, error_code: ControlPlaneErrorCode) -> None:
+        """Send a post-handshake encrypted ERROR frame before closing an unauthenticated socket."""
+        if self.session_cipher is None:
+            return
+        error_frame_bytes = encode_encrypted_control_plane_frame(
+            message_type=ControlPlaneMessageType.ERROR,
+            payload_dictionary={
+                "error_code": str(error_code),
+                "message": STANDARD_CONTROL_PLANE_ERROR_MESSAGES[error_code],
+            },
+            session_cipher=self.session_cipher,
+        )
+        try:
+            await self.event_loop.sock_sendall(self.control_plane_socket, error_frame_bytes)
+        except OSError:
+            pass
+
+
+class LanStreamServer:
+    """Central LanStream Server managing Control Plane TCP connections and Sessions."""
+
+    def __init__(
+        self,
+        server_configuration: ServerConfiguration,
+        *,
+        control_plane_listener_socket: socket.socket | None = None,
+        data_plane_udp_socket: socket.socket | None = None,
+    ) -> None:
+        """Initialize the LanStream Server with optional raw socket dependency injection."""
+        self._server_configuration: ServerConfiguration = server_configuration
+        self._injected_listener_socket: socket.socket | None = control_plane_listener_socket
+        self._injected_data_plane_udp_socket: socket.socket | None = data_plane_udp_socket
+        self._control_plane_listener_socket: socket.socket | None = None
+        self._data_plane_udp_socket: socket.socket | None = None
+        self._should_close_listener_socket: bool = control_plane_listener_socket is None
+        self._should_close_data_plane_udp_socket: bool = data_plane_udp_socket is None
+        self._bound_control_plane_port: int = server_configuration.control_plane_port
+        self._bound_data_plane_port: int = server_configuration.data_plane_port
+        self._server_storage: ServerStorage = ServerStorage(
+            server_configuration.server_storage_directory,
+            should_reset_storage=server_configuration.should_reset_storage,
+        )
+        self._session_registry: SessionRegistry = SessionRegistry()
+        self._presence_broadcast_lock: asyncio.Lock = asyncio.Lock()
+        self._accept_loop_task: asyncio.Task[None] | None = None
+        self._client_handler_tasks: set[asyncio.Task[None]] = set()
+        self._connected_client_sockets: set[socket.socket] = set()
+        self._is_running: bool = False
+        self._is_stopping: bool = False
+
+    @property
+    def bind_address(self) -> str:
+        """Return the network interface address this Server binds to."""
+        return self._server_configuration.bind_address
+
+    @property
+    def control_plane_port(self) -> int:
+        """Return the bound TCP Control Plane port."""
+        return self._bound_control_plane_port
+
+    @property
+    def data_plane_port(self) -> int:
+        """Return the bound UDP Data Plane port."""
+        return self._bound_data_plane_port
+
+    @property
+    def active_session_count(self) -> int:
+        """Return the count of currently authenticated active Sessions."""
+        return self._session_registry.active_session_count
+
+    @property
+    def active_sessions(self) -> tuple[ActiveSession, ...]:
+        """Return an immutable snapshot of all active authenticated Sessions."""
+        return tuple(self._session_registry.list_active_sessions())
+
+    def get_online_users(self) -> list[OnlineUserPresence]:
+        """Return the current snapshot of online Users tracked by the Server."""
+        return self._session_registry.build_presence_snapshot()
+
+    async def __aenter__(self) -> LanStreamServer:
+        """Start the Server when entering an async context."""
+        await self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exception_type: type[BaseException] | None,
+        exception_value: BaseException | None,
+        traceback_object: TracebackType | None,
+    ) -> None:
+        """Stop the Server cleanly when exiting an async context."""
+        await self.stop()
+
+    async def start(self) -> None:
+        """Bind explicit raw TCP/UDP sockets and start the non-blocking accept loop."""
+        if self._is_running:
+            return
+        self._is_stopping = False
+        await self._server_storage.initialize()
+
+        if self._injected_listener_socket is not None:
+            listener_socket = self._injected_listener_socket
+            listener_socket.setblocking(False)
+        else:
+            listener_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener_socket.setblocking(False)
+            listener_socket.bind(
+                (
+                    self._server_configuration.bind_address,
+                    self._server_configuration.control_plane_port,
+                )
+            )
+            listener_socket.listen(SERVER_LISTEN_BACKLOG_COUNT)
+
+        if self._injected_data_plane_udp_socket is not None:
+            udp_data_plane_socket = self._injected_data_plane_udp_socket
+            udp_data_plane_socket.setblocking(False)
+        else:
+            udp_data_plane_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp_data_plane_socket.setblocking(False)
+            udp_data_plane_socket.bind(
+                (
+                    self._server_configuration.bind_address,
+                    self._server_configuration.data_plane_port,
+                )
+            )
+
+        self._control_plane_listener_socket = listener_socket
+        self._data_plane_udp_socket = udp_data_plane_socket
+        self._bound_control_plane_port = int(listener_socket.getsockname()[1])
+        self._bound_data_plane_port = int(udp_data_plane_socket.getsockname()[1])
+        self._is_running = True
+
+        event_loop = asyncio.get_running_loop()
+        self._accept_loop_task = event_loop.create_task(self._run_accept_loop())
+
+    async def stop(self) -> None:
+        """Stop accepting connections, notify active Sessions, and close raw sockets."""
+        if not self._is_running:
+            return
+        self._is_stopping = True
+        self._is_running = False
+
+        if self._accept_loop_task is not None:
+            self._accept_loop_task.cancel()
+            await asyncio.gather(self._accept_loop_task, return_exceptions=True)
+            self._accept_loop_task = None
+
+        event_loop = asyncio.get_running_loop()
+        active_sessions = self._session_registry.list_active_sessions()
+        for active_session in active_sessions:
+            await active_session.send_encrypted_frame(
+                event_loop=event_loop,
+                message_type=ControlPlaneMessageType.DISCONNECT,
+                payload_dictionary={"reason": str(DisconnectReason.SERVER_SHUTDOWN)},
+            )
+            self._session_registry.remove_session(active_session.session_id)
+
+        handler_tasks_snapshot = list(self._client_handler_tasks)
+        for handler_task in handler_tasks_snapshot:
+            handler_task.cancel()
+        if handler_tasks_snapshot:
+            await asyncio.gather(*handler_tasks_snapshot, return_exceptions=True)
+        self._client_handler_tasks.clear()
+
+        for client_socket in list(self._connected_client_sockets):
+            self._close_socket_quietly(client_socket)
+        self._connected_client_sockets.clear()
+
+        if (
+            self._control_plane_listener_socket is not None
+            and self._should_close_listener_socket
+        ):
+            self._close_socket_quietly(self._control_plane_listener_socket)
+        self._control_plane_listener_socket = None
+
+        if (
+            self._data_plane_udp_socket is not None
+            and self._should_close_data_plane_udp_socket
+        ):
+            self._close_socket_quietly(self._data_plane_udp_socket)
+        self._data_plane_udp_socket = None
+
+    async def _run_accept_loop(self) -> None:
+        """Continuously accept raw TCP Client connections via loop.sock_accept."""
+        event_loop = asyncio.get_running_loop()
+        listener_socket = self._control_plane_listener_socket
+        if listener_socket is None:
+            return
+
+        while self._is_running:
+            try:
+                accepted_socket, accepted_address = await event_loop.sock_accept(
+                    listener_socket
+                )
+            except asyncio.CancelledError:
+                raise
+            except OSError:
+                if not self._is_running:
+                    break
+                continue
+
+            accepted_socket.setblocking(False)
+            try:
+                accepted_socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+            self._connected_client_sockets.add(accepted_socket)
+            client_ip_address = str(accepted_address[0])
+            client_tcp_port = int(accepted_address[1])
+            handler_task = event_loop.create_task(
+                self._handle_client_connection(
+                    client_socket=accepted_socket,
+                    client_ip_address=client_ip_address,
+                    client_tcp_port=client_tcp_port,
+                )
+            )
+            self._client_handler_tasks.add(handler_task)
+            handler_task.add_done_callback(self._client_handler_tasks.discard)
+
+    async def _handle_client_connection(
+        self,
+        client_socket: socket.socket,
+        client_ip_address: str,
+        client_tcp_port: int,
+    ) -> None:
+        """Drive handshake, key agreement, authentication, and lifecycle for one Client."""
+        event_loop = asyncio.get_running_loop()
+        pending_channel = _PendingControlPlaneChannel(
+            event_loop=event_loop,
+            control_plane_socket=client_socket,
+            frame_buffer=ControlPlaneFrameBuffer(),
+        )
+        active_session: ActiveSession | None = None
+
+        try:
+            session_cipher = await self._complete_server_handshake(pending_channel)
+            if session_cipher is None:
+                return
+            pending_channel.session_cipher = session_cipher
+
+            active_session = await self._authenticate_session(
+                pending_channel=pending_channel,
+                client_ip_address=client_ip_address,
+                client_tcp_port=client_tcp_port,
+            )
+            if active_session is None:
+                return
+
+            await self._run_active_session_loop(
+                pending_channel=pending_channel,
+                active_session=active_session,
+            )
+        except asyncio.CancelledError:
+            raise
+        except (
+            CryptographicVerificationError,
+            ConnectionResetError,
+            BrokenPipeError,
+            TimeoutError,
+            OSError,
+        ):
+            pass
+        finally:
+            removed_session: ActiveSession | None = None
+            if active_session is not None:
+                removed_session = self._session_registry.remove_session(
+                    active_session.session_id
+                )
+            self._connected_client_sockets.discard(client_socket)
+            self._close_socket_quietly(client_socket)
+            if (
+                removed_session is not None
+                and self._is_running
+                and not self._is_stopping
+            ):
+                await self._broadcast_presence_update()
+
+    async def _run_active_session_loop(
+        self,
+        pending_channel: _PendingControlPlaneChannel,
+        active_session: ActiveSession,
+    ) -> None:
+        """Process post-authentication encrypted Control Plane frames for an ActiveSession."""
+        session_cipher = active_session.session_cipher
+        try:
+            while self._is_running:
+                raw_frame = await pending_channel.read_next_raw_frame()
+                if raw_frame is None:
+                    break
+                decoded_payload = decode_control_plane_frame_payload(
+                    raw_frame=raw_frame,
+                    session_cipher=session_cipher,
+                )
+                if raw_frame.header.message_type == ControlPlaneMessageType.DISCONNECT:
+                    validate_disconnect_payload(decoded_payload)
+                    break
+                raise ProtocolFrameError(
+                    f"Unexpected Control Plane message {raw_frame.header.message_type.name} "
+                    "on active Session."
+                )
+        except ProtocolFrameError:
+            await active_session.send_encrypted_frame(
+                event_loop=pending_channel.event_loop,
+                message_type=ControlPlaneMessageType.ERROR,
+                payload_dictionary={
+                    "error_code": str(ControlPlaneErrorCode.PROTOCOL_ERROR),
+                    "message": STANDARD_CONTROL_PLANE_ERROR_MESSAGES[
+                        ControlPlaneErrorCode.PROTOCOL_ERROR
+                    ],
+                },
+            )
+
+    async def _complete_server_handshake(
+        self,
+        pending_channel: _PendingControlPlaneChannel,
+    ) -> AesGcmSessionCipher | None:
+        """Receive plaintext HELLO, derive Session cipher, and reply with SERVER_HELLO."""
+        try:
+            raw_hello_frame = await pending_channel.read_next_raw_frame()
+            if raw_hello_frame is None:
+                return None
+
+            if (
+                raw_hello_frame.header.is_encrypted
+                or raw_hello_frame.header.message_type != ControlPlaneMessageType.HELLO
+            ):
+                raise ProtocolFrameError("Initial Control Plane frame must be plaintext HELLO.")
+
+            hello_payload = decode_control_plane_frame_payload(
+                raw_frame=raw_hello_frame,
+                session_cipher=None,
+            )
+            validate_wire_protocol_version(hello_payload.get("protocol_version"))
+
+            server_handshake = EphemeralX25519Handshake()
+            session_cipher = server_handshake.derive_session_cipher_as_server(
+                client_public_key_base64=hello_payload.get("client_x25519_public_key_base64"),
+                client_nonce_hex=hello_payload.get("client_nonce_hex"),
+            )
+        except (ProtocolFrameError, CryptographicVerificationError):
+            await pending_channel.send_plaintext_error(ControlPlaneErrorCode.PROTOCOL_ERROR)
+            return None
+
+        server_hello_bytes = encode_plaintext_control_plane_frame(
+            message_type=ControlPlaneMessageType.SERVER_HELLO,
+            payload_dictionary={
+                "protocol_version": PROTOCOL_VERSION,
+                "server_x25519_public_key_base64": server_handshake.public_key_base64,
+                "server_nonce_hex": server_handshake.handshake_nonce_hex,
+                "data_plane_udp_port": self._bound_data_plane_port,
+            },
+        )
+        await pending_channel.event_loop.sock_sendall(
+            pending_channel.control_plane_socket,
+            server_hello_bytes,
+        )
+        return session_cipher
+
+    async def _authenticate_session(
+        self,
+        pending_channel: _PendingControlPlaneChannel,
+        client_ip_address: str,
+        client_tcp_port: int,
+    ) -> ActiveSession | None:
+        """Process encrypted AUTH_REQUEST and bind a newly authenticated ActiveSession."""
+        session_cipher = pending_channel.session_cipher
+        if session_cipher is None:
+            return None
+
+        try:
+            raw_authentication_frame = await pending_channel.read_next_raw_frame()
+            if raw_authentication_frame is None:
+                return None
+
+            authentication_payload = decode_control_plane_frame_payload(
+                raw_frame=raw_authentication_frame,
+                session_cipher=session_cipher,
+            )
+        except CryptographicVerificationError:
+            # Discard tampered ciphertext or header AAD without mutating state.
+            return None
+        except ProtocolFrameError:
+            await pending_channel.send_encrypted_error(ControlPlaneErrorCode.PROTOCOL_ERROR)
+            return None
+
+        if raw_authentication_frame.header.message_type != ControlPlaneMessageType.AUTH_REQUEST:
+            await pending_channel.send_encrypted_error(ControlPlaneErrorCode.UNAUTHORIZED)
+            return None
+
+        raw_username = authentication_payload.get("username")
+        raw_password = authentication_payload.get("password")
+        try:
+            validated_udp_port = validate_wire_port_number(
+                authentication_payload.get("client_data_plane_udp_port")
+            )
+        except ProtocolFrameError:
+            await pending_channel.send_encrypted_error(ControlPlaneErrorCode.PROTOCOL_ERROR)
+            return None
+
+        if not isinstance(raw_username, str) or not isinstance(raw_password, str):
+            await pending_channel.send_encrypted_error(ControlPlaneErrorCode.PROTOCOL_ERROR)
+            return None
+
+        try:
+            validated_username = validate_username(raw_username)
+        except ValueError:
+            await pending_channel.send_encrypted_error(ControlPlaneErrorCode.INVALID_USERNAME)
+            return None
+
+        if len(raw_password) == 0:
+            await pending_channel.send_encrypted_error(ControlPlaneErrorCode.INVALID_PASSWORD)
+            return None
+
+        username_lock = self._server_storage.get_username_lock(validated_username)
+        async with username_lock:
+            if self._session_registry.is_username_active(validated_username):
+                await pending_channel.send_encrypted_error(
+                    ControlPlaneErrorCode.USERNAME_ALREADY_ACTIVE
+                )
+                return None
+
+            try:
+                registration_status = (
+                    await self._server_storage.authenticate_or_register_user(
+                        username=validated_username,
+                        plaintext_password=raw_password,
+                    )
+                )
+            except InvalidUserPasswordError:
+                await pending_channel.send_encrypted_error(
+                    ControlPlaneErrorCode.INVALID_PASSWORD
+                )
+                return None
+
+            active_session = self._session_registry.register_session(
+                username=validated_username,
+                client_ip_address=client_ip_address,
+                client_control_plane_tcp_port=client_tcp_port,
+                control_plane_socket=pending_channel.control_plane_socket,
+                data_plane_udp_port=validated_udp_port,
+                session_cipher=session_cipher,
+            )
+
+        try:
+            await active_session.send_authentication_response(
+                event_loop=pending_channel.event_loop,
+                registration_status=registration_status,
+            )
+        except BaseException:
+            self._session_registry.remove_session(active_session.session_id)
+            raise
+
+        await self._broadcast_presence_update()
+        return active_session
+
+    async def _broadcast_presence_update(self) -> None:
+        """Broadcast the current online Users snapshot to every active Session."""
+        event_loop = asyncio.get_running_loop()
+        async with self._presence_broadcast_lock:
+            if not self._is_running or self._is_stopping:
+                return
+            online_users_payload = [
+                presence_entry.to_dictionary()
+                for presence_entry in self._session_registry.build_presence_snapshot()
+            ]
+            target_sessions = self._session_registry.list_active_sessions()
+            if not target_sessions:
+                return
+            await asyncio.gather(
+                *(
+                    target_session.send_encrypted_frame(
+                        event_loop=event_loop,
+                        message_type=ControlPlaneMessageType.PRESENCE_UPDATE,
+                        payload_dictionary={"online_users": online_users_payload},
+                    )
+                    for target_session in target_sessions
+                ),
+                return_exceptions=True,
+            )
+
+    @staticmethod
+    def _close_socket_quietly(raw_socket: socket.socket) -> None:
+        """Close a raw socket while suppressing teardown OS errors."""
+        try:
+            raw_socket.close()
+        except OSError:
+            pass

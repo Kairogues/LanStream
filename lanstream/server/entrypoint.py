@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from dataclasses import dataclass
 from pathlib import Path
 
 from lanstream.protocol import (
@@ -13,21 +12,12 @@ from lanstream.protocol import (
     DEFAULT_SERVER_DISCOVERY_PORT,
     validate_network_port,
 )
-
-DEFAULT_SERVER_BIND_ADDRESS: str = "0.0.0.0"
-DEFAULT_SERVER_STORAGE_DIRECTORY: Path = Path("server_data")
-
-
-@dataclass(frozen=True)
-class ServerConfiguration:
-    """Immutable startup configuration for the central LanStream Server."""
-
-    bind_address: str = DEFAULT_SERVER_BIND_ADDRESS
-    control_plane_port: int = DEFAULT_CONTROL_PLANE_PORT
-    data_plane_port: int = DEFAULT_DATA_PLANE_PORT
-    server_discovery_port: int = DEFAULT_SERVER_DISCOVERY_PORT
-    server_storage_directory: Path = DEFAULT_SERVER_STORAGE_DIRECTORY
-    should_reset_storage: bool = False
+from lanstream.server.configuration import (
+    DEFAULT_SERVER_BIND_ADDRESS,
+    DEFAULT_SERVER_STORAGE_DIRECTORY,
+    ServerConfiguration,
+)
+from lanstream.server.control_plane_server import LanStreamServer
 
 
 def build_server_argument_parser() -> argparse.ArgumentParser:
@@ -95,19 +85,32 @@ def parse_server_arguments(
     )
 
 
-async def run_server_coroutine(server_configuration: ServerConfiguration) -> int:
-    """Initialize the LanStream Server runtime under the asyncio event loop."""
-    print(
-        "LanStream Server ready "
-        f"(Control Plane TCP {server_configuration.bind_address}:{server_configuration.control_plane_port}, "
-        f"Data Plane UDP {server_configuration.bind_address}:{server_configuration.data_plane_port}, "
-        f"Server Discovery UDP port {server_configuration.server_discovery_port}, "
-        f"Server Storage {server_configuration.server_storage_directory})"
+async def run_server_coroutine(
+    server_configuration: ServerConfiguration,
+    *,
+    shutdown_event: asyncio.Event | None = None,
+) -> int:
+    """Start the LanStream Server under asyncio and run until shutdown_event is set."""
+    resolved_shutdown_event = (
+        shutdown_event if shutdown_event is not None else asyncio.Event()
     )
+    async with LanStreamServer(server_configuration) as server:
+        print(
+            "LanStream Server ready "
+            f"(Control Plane TCP {server.bind_address}:{server.control_plane_port}, "
+            f"Data Plane UDP {server.bind_address}:{server.data_plane_port}, "
+            f"Server Discovery UDP port {server_configuration.server_discovery_port}, "
+            f"Server Storage {server_configuration.server_storage_directory})",
+            flush=True,
+        )
+        await resolved_shutdown_event.wait()
     return 0
 
 
 def run_server_cli(command_line_arguments: list[str] | None = None) -> int:
-    """Parse CLI arguments and run the LanStream Server."""
+    """Parse CLI arguments and run the LanStream Server until interrupted."""
     server_configuration = parse_server_arguments(command_line_arguments)
-    return asyncio.run(run_server_coroutine(server_configuration))
+    try:
+        return asyncio.run(run_server_coroutine(server_configuration))
+    except KeyboardInterrupt:
+        return 0
