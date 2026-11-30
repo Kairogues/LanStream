@@ -7,6 +7,7 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 
+from lanstream.client.control_plane_client import LanStreamClient
 from lanstream.protocol import (
     DEFAULT_CONTROL_PLANE_PORT,
     validate_network_port,
@@ -14,6 +15,7 @@ from lanstream.protocol import (
 from lanstream.ui_bridge import (
     DEFAULT_UI_BRIDGE_PORT,
     LOCALHOST_BIND_ADDRESS,
+    UiBridgeServer,
 )
 
 DEFAULT_DOWNLOAD_DIRECTORY: Path = Path("downloads")
@@ -82,18 +84,36 @@ def parse_client_arguments(
     )
 
 
-async def run_client_coroutine(client_configuration: ClientConfiguration) -> int:
-    """Initialize the LanStream Client runtime under the asyncio event loop."""
-    print(
-        "LanStream Client ready "
-        f"(UI Bridge http://{LOCALHOST_BIND_ADDRESS}:"
-        f"{client_configuration.ui_bridge_port}, "
-        f"downloads {client_configuration.download_directory})"
+async def run_client_coroutine(
+    client_configuration: ClientConfiguration,
+    *,
+    shutdown_event: asyncio.Event | None = None,
+) -> int:
+    """Start the LanStream Client and its embedded localhost UI Bridge until shutdown."""
+    resolved_shutdown_event = (
+        shutdown_event if shutdown_event is not None else asyncio.Event()
     )
+    async with LanStreamClient() as client:
+        async with UiBridgeServer(
+            client=client,
+            ui_bridge_port=client_configuration.ui_bridge_port,
+            default_server_host=client_configuration.server_host,
+            default_server_control_plane_port=client_configuration.server_control_plane_port,
+        ) as ui_bridge:
+            print(
+                "LanStream Client ready "
+                f"(UI Bridge {ui_bridge.base_url}, "
+                f"downloads {client_configuration.download_directory})",
+                flush=True,
+            )
+            await resolved_shutdown_event.wait()
     return 0
 
 
 def run_client_cli(command_line_arguments: list[str] | None = None) -> int:
-    """Parse CLI arguments and run the LanStream Client."""
+    """Parse CLI arguments and run the LanStream Client until interrupted."""
     client_configuration = parse_client_arguments(command_line_arguments)
-    return asyncio.run(run_client_coroutine(client_configuration))
+    try:
+        return asyncio.run(run_client_coroutine(client_configuration))
+    except KeyboardInterrupt:
+        return 0

@@ -1,0 +1,673 @@
+"""Explicit raw-socket asyncio HTTP/1.1 + Server-Sent Events localhost UI Bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import socket
+from types import TracebackType
+from typing import Protocol
+
+from lanstream.protocol import (
+    DEFAULT_CONTROL_PLANE_PORT,
+    MAXIMUM_VALID_NETWORK_PORT,
+    MINIMUM_VALID_NETWORK_PORT,
+    STANDARD_CONTROL_PLANE_ERROR_MESSAGES,
+    ControlPlaneErrorCode,
+    OnlineUserPresence,
+    validate_username,
+)
+from lanstream.ui_bridge.http_protocol import (
+    HTTP_HEADER_TERMINATOR_BYTES,
+    MAXIMUM_HTTP_HEADER_SIZE_BYTES,
+    HttpProtocolError,
+    HttpRequest,
+    HttpResponse,
+    build_json_http_response,
+    build_sse_stream_response_header_bytes,
+    format_sse_event_bytes,
+    format_sse_keepalive_comment_bytes,
+    parse_http_request_head,
+    serialize_http_response,
+)
+from lanstream.web_ui import WEB_UI_ASSETS_DIRECTORY
+
+DEFAULT_UI_BRIDGE_PORT: int = 8081
+LOCALHOST_BIND_ADDRESS: str = "127.0.0.1"
+UI_BRIDGE_SOCKET_BACKLOG_COUNT: int = 64
+UI_BRIDGE_READ_CHUNK_SIZE_BYTES: int = 16_384
+UI_BRIDGE_REQUEST_READ_TIMEOUT_SECONDS: float = 10.0
+
+STATIC_ASSET_ROUTE_TABLE: dict[str, tuple[str, str]] = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/application.js": ("application.js", "application/javascript; charset=utf-8"),
+}
+
+CLIENT_ERROR_HTTP_STATUS_TABLE: dict[str, int] = {
+    str(ControlPlaneErrorCode.INVALID_PASSWORD): 401,
+    str(ControlPlaneErrorCode.USERNAME_ALREADY_ACTIVE): 409,
+    str(ControlPlaneErrorCode.INVALID_USERNAME): 400,
+    "SERVER_UNREACHABLE": 503,
+    "CONTROL_PLANE_ERROR": 502,
+}
+
+
+class UiBridgeSessionSnapshotProtocol(Protocol):
+    """Structural protocol for an authenticated Client Session snapshot."""
+
+    @property
+    def is_encrypted(self) -> bool: ...
+
+    def to_dictionary(self) -> dict[str, object]: ...
+
+
+class UiBridgeSessionEventProtocol(Protocol):
+    """Structural protocol for a real-time Client Session or presence event."""
+
+    @property
+    def event_type(self) -> str: ...
+
+    @property
+    def payload(self) -> dict[str, object]: ...
+
+
+class UiBridgeClientProtocol(Protocol):
+    """Structural protocol decoupling UiBridgeServer from concrete Client imports."""
+
+    @property
+    def is_connected(self) -> bool: ...
+
+    @property
+    def session_snapshot(self) -> UiBridgeSessionSnapshotProtocol | None: ...
+
+    @property
+    def online_users(self) -> tuple[OnlineUserPresence, ...]: ...
+
+    async def connect_and_authenticate(
+        self,
+        server_host: str,
+        server_control_plane_port: int,
+        username: str,
+        password: str,
+    ) -> UiBridgeSessionSnapshotProtocol: ...
+
+    async def disconnect(self) -> None: ...
+
+    def subscribe_client_events(
+        self,
+    ) -> asyncio.Queue[UiBridgeSessionEventProtocol]: ...
+
+    def unsubscribe_client_events(
+        self,
+        subscriber_queue: asyncio.Queue[UiBridgeSessionEventProtocol],
+    ) -> None: ...
+
+
+class UiBridgeServer:
+    """Localhost-only (127.0.0.1) raw-socket HTTP/1.1 + SSE UI Bridge embedded in each Client."""
+
+    def __init__(
+        self,
+        *,
+        client: UiBridgeClientProtocol,
+        ui_bridge_port: int = DEFAULT_UI_BRIDGE_PORT,
+        default_server_host: str | None = None,
+        default_server_control_plane_port: int = DEFAULT_CONTROL_PLANE_PORT,
+        assets_directory: Path = WEB_UI_ASSETS_DIRECTORY,
+        sse_keepalive_interval_seconds: float = 15.0,
+    ) -> None:
+        """Configure the localhost UI Bridge bound strictly to 127.0.0.1."""
+        self._client: UiBridgeClientProtocol = client
+        self._configured_ui_bridge_port: int = ui_bridge_port
+        self._default_server_host: str | None = default_server_host
+        self._default_server_control_plane_port: int = default_server_control_plane_port
+        self._assets_directory: Path = assets_directory
+        self._sse_keepalive_interval_seconds: float = sse_keepalive_interval_seconds
+
+        self._listener_socket: socket.socket | None = None
+        self._bound_port: int = 0
+        self._accept_loop_task: asyncio.Task[None] | None = None
+        self._connection_tasks: set[asyncio.Task[None]] = set()
+        self._open_client_sockets: set[socket.socket] = set()
+        self._session_transition_lock: asyncio.Lock = asyncio.Lock()
+        self._next_sse_event_identifier: int = 1
+        self._is_running: bool = False
+
+    @property
+    def bind_address(self) -> str:
+        """Return the strict localhost bind address (127.0.0.1)."""
+        return LOCALHOST_BIND_ADDRESS
+
+    @property
+    def bound_port(self) -> int:
+        """Return the active TCP port bound by this UI Bridge."""
+        return self._bound_port
+
+    @property
+    def base_url(self) -> str:
+        """Return the localhost HTTP URL for opening this Client in a browser."""
+        return f"http://{LOCALHOST_BIND_ADDRESS}:{self._bound_port}"
+
+    async def start(self) -> None:
+        """Bind an explicit raw TCP socket to 127.0.0.1 and begin accepting HTTP requests."""
+        if self._is_running:
+            return
+
+        listener_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener_socket.setblocking(False)
+        try:
+            listener_socket.bind((LOCALHOST_BIND_ADDRESS, self._configured_ui_bridge_port))
+            listener_socket.listen(UI_BRIDGE_SOCKET_BACKLOG_COUNT)
+        except BaseException:
+            listener_socket.close()
+            raise
+
+        self._listener_socket = listener_socket
+        self._bound_port = int(listener_socket.getsockname()[1])
+        self._is_running = True
+
+        event_loop = asyncio.get_running_loop()
+        self._accept_loop_task = event_loop.create_task(self._accept_http_connections_loop())
+
+    async def stop(self) -> None:
+        """Stop accepting HTTP connections and close every active UI Bridge socket."""
+        if not self._is_running:
+            return
+        self._is_running = False
+
+        if self._accept_loop_task is not None:
+            self._accept_loop_task.cancel()
+            await asyncio.gather(self._accept_loop_task, return_exceptions=True)
+            self._accept_loop_task = None
+
+        active_tasks = list(self._connection_tasks)
+        for connection_task in active_tasks:
+            connection_task.cancel()
+        if active_tasks:
+            await asyncio.gather(*active_tasks, return_exceptions=True)
+        self._connection_tasks.clear()
+
+        for client_http_socket in list(self._open_client_sockets):
+            self._close_socket_quietly(client_http_socket)
+        self._open_client_sockets.clear()
+
+        if self._listener_socket is not None:
+            self._close_socket_quietly(self._listener_socket)
+            self._listener_socket = None
+
+    async def __aenter__(self) -> UiBridgeServer:
+        """Start the UI Bridge when entering an async context."""
+        await self.start()
+        return self
+
+    async def __aexit__(
+        self,
+        exception_type: type[BaseException] | None,
+        exception_value: BaseException | None,
+        traceback_object: TracebackType | None,
+    ) -> None:
+        """Stop the UI Bridge cleanly when leaving an async context."""
+        await self.stop()
+
+    def build_state_snapshot_dictionary(self) -> dict[str, object]:
+        """Return the current Client Session, presence, and default Server configuration."""
+        active_session_snapshot = self._client.session_snapshot
+        return {
+            "is_connected": self._client.is_connected,
+            "is_encrypted": bool(
+                active_session_snapshot is not None and active_session_snapshot.is_encrypted
+            ),
+            "session": (
+                active_session_snapshot.to_dictionary()
+                if active_session_snapshot is not None
+                else None
+            ),
+            "online_users": [
+                presence_entry.to_dictionary()
+                for presence_entry in self._client.online_users
+            ],
+            "defaults": {
+                "server_host": self._default_server_host,
+                "server_control_plane_port": self._default_server_control_plane_port,
+            },
+        }
+
+    async def _accept_http_connections_loop(self) -> None:
+        """Accept incoming localhost TCP connections on the raw UI Bridge listener socket."""
+        event_loop = asyncio.get_running_loop()
+        assert self._listener_socket is not None
+
+        while self._is_running:
+            try:
+                client_http_socket, _ = await event_loop.sock_accept(self._listener_socket)
+            except asyncio.CancelledError:
+                break
+            except OSError:
+                if not self._is_running:
+                    break
+                continue
+
+            client_http_socket.setblocking(False)
+            self._open_client_sockets.add(client_http_socket)
+            connection_task = event_loop.create_task(
+                self._handle_http_client_socket(client_http_socket)
+            )
+            self._connection_tasks.add(connection_task)
+            connection_task.add_done_callback(self._connection_tasks.discard)
+
+    async def _handle_http_client_socket(self, client_http_socket: socket.socket) -> None:
+        """Read one HTTP/1.1 request, dispatch its route or SSE stream, and close cleanly."""
+        event_loop = asyncio.get_running_loop()
+        try:
+            http_request = await self._read_http_request(event_loop, client_http_socket)
+            if http_request is None:
+                return
+            if http_request.path == "/api/events":
+                if http_request.method != "GET":
+                    method_error_response = self._build_method_not_allowed_response(
+                        allowed_method="GET",
+                        route_path="/api/events",
+                    )
+                    await event_loop.sock_sendall(
+                        client_http_socket,
+                        serialize_http_response(method_error_response),
+                    )
+                    return
+                await self._stream_sse_events(event_loop, client_http_socket)
+                return
+
+            http_response = await self._dispatch_http_request(http_request)
+            await event_loop.sock_sendall(
+                client_http_socket,
+                serialize_http_response(http_response),
+            )
+        except HttpProtocolError as protocol_error:
+            error_response = build_json_http_response(
+                protocol_error.status_code,
+                {
+                    "ok": False,
+                    "error_code": "BAD_HTTP_REQUEST",
+                    "message": str(protocol_error),
+                },
+            )
+            try:
+                await event_loop.sock_sendall(
+                    client_http_socket,
+                    serialize_http_response(error_response),
+                )
+            except OSError:
+                pass
+        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, TimeoutError, OSError):
+            pass
+        finally:
+            self._open_client_sockets.discard(client_http_socket)
+            self._close_socket_quietly(client_http_socket)
+
+    async def _read_http_request(
+        self,
+        event_loop: asyncio.AbstractEventLoop,
+        client_http_socket: socket.socket,
+    ) -> HttpRequest | None:
+        """Read HTTP/1.1 headers and Content-Length body from client_http_socket."""
+        receive_buffer = bytearray()
+
+        while True:
+            header_terminator_index = receive_buffer.find(HTTP_HEADER_TERMINATOR_BYTES)
+            if header_terminator_index != -1:
+                break
+            if len(receive_buffer) > MAXIMUM_HTTP_HEADER_SIZE_BYTES:
+                raise HttpProtocolError(
+                    "HTTP request headers exceed maximum allowed byte length.",
+                    status_code=431,
+                )
+            received_chunk_bytes = await asyncio.wait_for(
+                event_loop.sock_recv(client_http_socket, UI_BRIDGE_READ_CHUNK_SIZE_BYTES),
+                timeout=UI_BRIDGE_REQUEST_READ_TIMEOUT_SECONDS,
+            )
+            if not received_chunk_bytes:
+                return None
+            receive_buffer.extend(received_chunk_bytes)
+
+        raw_header_block_bytes = bytes(receive_buffer[:header_terminator_index])
+        body_start_index = header_terminator_index + len(HTTP_HEADER_TERMINATOR_BYTES)
+        request_head = parse_http_request_head(raw_header_block_bytes)
+
+        body_buffer = bytearray(receive_buffer[body_start_index:])
+        while len(body_buffer) < request_head.content_length_bytes:
+            remaining_bytes_count = request_head.content_length_bytes - len(body_buffer)
+            read_size_bytes = min(UI_BRIDGE_READ_CHUNK_SIZE_BYTES, remaining_bytes_count)
+            received_chunk_bytes = await asyncio.wait_for(
+                event_loop.sock_recv(client_http_socket, read_size_bytes),
+                timeout=UI_BRIDGE_REQUEST_READ_TIMEOUT_SECONDS,
+            )
+            if not received_chunk_bytes:
+                raise HttpProtocolError("Unexpected EOF while reading HTTP request body.")
+            body_buffer.extend(received_chunk_bytes)
+
+        return HttpRequest(
+            head=request_head,
+            body_bytes=bytes(body_buffer[: request_head.content_length_bytes]),
+        )
+
+    async def _dispatch_http_request(self, http_request: HttpRequest) -> HttpResponse:
+        """Route a parsed HTTP/1.1 request to static Web UI assets or JSON action endpoints."""
+        if http_request.path in STATIC_ASSET_ROUTE_TABLE:
+            if http_request.method != "GET":
+                return self._build_method_not_allowed_response(
+                    allowed_method="GET",
+                    route_path=http_request.path,
+                )
+            asset_filename, content_type = STATIC_ASSET_ROUTE_TABLE[http_request.path]
+            return self._load_static_asset_response(asset_filename, content_type)
+
+        if http_request.path == "/api/connect":
+            if http_request.method != "POST":
+                return self._build_method_not_allowed_response(
+                    allowed_method="POST",
+                    route_path="/api/connect",
+                )
+            return await self._handle_connect_request(http_request)
+
+        if http_request.path == "/api/disconnect":
+            if http_request.method != "POST":
+                return self._build_method_not_allowed_response(
+                    allowed_method="POST",
+                    route_path="/api/disconnect",
+                )
+            return await self._handle_disconnect_request()
+
+        return build_json_http_response(
+            404,
+            {
+                "ok": False,
+                "error_code": "NOT_FOUND",
+                "message": f"Route not found: {http_request.path}",
+            },
+        )
+
+    async def _handle_connect_request(self, http_request: HttpRequest) -> HttpResponse:
+        """Validate credentials and Server Host:Port, then authenticate the Client Session."""
+        request_payload = self._decode_json_request_object(http_request.body_bytes)
+        if request_payload is None:
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "INVALID_REQUEST",
+                    "message": "Request body must be a valid UTF-8 JSON object.",
+                },
+            )
+
+        parsed_endpoint = self._extract_server_endpoint(request_payload)
+        if parsed_endpoint is None:
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "INVALID_SERVER_ADDRESS",
+                    "message": "Enter a valid Server address in Host:Port format (port 1–65535).",
+                },
+            )
+        server_host, server_control_plane_port = parsed_endpoint
+
+        raw_username = request_payload.get("username")
+        if not isinstance(raw_username, str):
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": str(ControlPlaneErrorCode.INVALID_USERNAME),
+                    "message": STANDARD_CONTROL_PLANE_ERROR_MESSAGES[
+                        ControlPlaneErrorCode.INVALID_USERNAME
+                    ],
+                },
+            )
+        try:
+            validated_username = validate_username(raw_username.strip())
+        except ValueError as username_error:
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": str(ControlPlaneErrorCode.INVALID_USERNAME),
+                    "message": str(username_error),
+                },
+            )
+
+        raw_password = request_payload.get("password")
+        if not isinstance(raw_password, str) or not raw_password:
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "INVALID_PASSWORD_INPUT",
+                    "message": "Password cannot be empty.",
+                },
+            )
+
+        async with self._session_transition_lock:
+            if self._client.is_connected:
+                return build_json_http_response(
+                    409,
+                    {
+                        "ok": False,
+                        "error_code": "ALREADY_CONNECTED",
+                        "message": "Client already holds an active Session.",
+                    },
+                )
+            try:
+                authenticated_session_snapshot = await self._client.connect_and_authenticate(
+                    server_host=server_host,
+                    server_control_plane_port=server_control_plane_port,
+                    username=validated_username,
+                    password=raw_password,
+                )
+            except Exception as connect_error:
+                error_code = getattr(connect_error, "error_code", None)
+                error_message = getattr(connect_error, "error_message", None)
+                if isinstance(error_code, str) and isinstance(error_message, str):
+                    status_code = CLIENT_ERROR_HTTP_STATUS_TABLE.get(error_code, 400)
+                    return build_json_http_response(
+                        status_code,
+                        {
+                            "ok": False,
+                            "error_code": error_code,
+                            "message": error_message,
+                        },
+                    )
+                raise
+
+        # Omit online_users here so a slower HTTP response cannot overwrite a fresher SSE presence_update.
+        return build_json_http_response(
+            200,
+            {
+                "ok": True,
+                "is_connected": True,
+                "is_encrypted": authenticated_session_snapshot.is_encrypted,
+                "session": authenticated_session_snapshot.to_dictionary(),
+            },
+        )
+
+    async def _handle_disconnect_request(self) -> HttpResponse:
+        """Gracefully end the active Client Session and return the disconnected state."""
+        async with self._session_transition_lock:
+            await self._client.disconnect()
+        return build_json_http_response(
+            200,
+            {
+                "ok": True,
+                "is_connected": False,
+                "is_encrypted": False,
+                "session": None,
+                "online_users": [],
+            },
+        )
+
+    def _load_static_asset_response(
+        self,
+        asset_filename: str,
+        content_type: str,
+    ) -> HttpResponse:
+        """Read an allowlisted static Web UI asset file from disk."""
+        asset_file_path = self._assets_directory / asset_filename
+        if not asset_file_path.is_file():
+            return build_json_http_response(
+                404,
+                {
+                    "ok": False,
+                    "error_code": "ASSET_NOT_FOUND",
+                    "message": f"Static asset not found: {asset_filename}",
+                },
+            )
+        return HttpResponse(
+            status_code=200,
+            content_type=content_type,
+            body_bytes=asset_file_path.read_bytes(),
+        )
+
+    async def _stream_sse_events(
+        self,
+        event_loop: asyncio.AbstractEventLoop,
+        client_http_socket: socket.socket,
+    ) -> None:
+        """Stream real-time Client Session and presence events over raw HTTP/1.1 SSE."""
+        subscriber_queue = self._client.subscribe_client_events()
+        browser_disconnect_task: asyncio.Task[bytes] | None = None
+        next_event_task: asyncio.Task[UiBridgeSessionEventProtocol] | None = None
+        try:
+            initial_state_snapshot = self.build_state_snapshot_dictionary()
+            initial_event_identifier = self._allocate_sse_event_identifier()
+            initial_sse_bytes = (
+                build_sse_stream_response_header_bytes()
+                + format_sse_event_bytes(
+                    "state_snapshot",
+                    initial_state_snapshot,
+                    event_identifier=initial_event_identifier,
+                )
+            )
+            await event_loop.sock_sendall(client_http_socket, initial_sse_bytes)
+
+            browser_disconnect_task = event_loop.create_task(
+                event_loop.sock_recv(client_http_socket, 1)
+            )
+            while self._is_running:
+                next_event_task = event_loop.create_task(subscriber_queue.get())
+                completed_tasks, _ = await asyncio.wait(
+                    {next_event_task, browser_disconnect_task},
+                    timeout=self._sse_keepalive_interval_seconds,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+
+                if not completed_tasks:
+                    next_event_task.cancel()
+                    await asyncio.gather(next_event_task, return_exceptions=True)
+                    next_event_task = None
+                    await event_loop.sock_sendall(
+                        client_http_socket,
+                        format_sse_keepalive_comment_bytes(),
+                    )
+                    continue
+
+                if browser_disconnect_task in completed_tasks:
+                    next_event_task.cancel()
+                    await asyncio.gather(next_event_task, return_exceptions=True)
+                    next_event_task = None
+                    try:
+                        received_browser_bytes = browser_disconnect_task.result()
+                    except OSError:
+                        break
+                    if not received_browser_bytes:
+                        break
+                    browser_disconnect_task = event_loop.create_task(
+                        event_loop.sock_recv(client_http_socket, 1)
+                    )
+                    continue
+
+                client_session_event = next_event_task.result()
+                next_event_task = None
+                event_identifier = self._allocate_sse_event_identifier()
+                encoded_event_bytes = format_sse_event_bytes(
+                    client_session_event.event_type,
+                    client_session_event.payload,
+                    event_identifier=event_identifier,
+                )
+                await event_loop.sock_sendall(client_http_socket, encoded_event_bytes)
+        finally:
+            if next_event_task is not None:
+                next_event_task.cancel()
+                await asyncio.gather(next_event_task, return_exceptions=True)
+            if browser_disconnect_task is not None:
+                browser_disconnect_task.cancel()
+                await asyncio.gather(browser_disconnect_task, return_exceptions=True)
+            self._client.unsubscribe_client_events(subscriber_queue)
+
+    def _allocate_sse_event_identifier(self) -> int:
+        """Return a monotonically increasing numeric SSE event id."""
+        allocated_identifier = self._next_sse_event_identifier
+        self._next_sse_event_identifier += 1
+        return allocated_identifier
+
+    @staticmethod
+    def _build_method_not_allowed_response(
+        *,
+        allowed_method: str,
+        route_path: str,
+    ) -> HttpResponse:
+        """Build a standardized 405 Method Not Allowed JSON response."""
+        return build_json_http_response(
+            405,
+            {
+                "ok": False,
+                "error_code": "METHOD_NOT_ALLOWED",
+                "message": f"Use {allowed_method} for {route_path}.",
+            },
+            extra_headers={"Allow": allowed_method},
+        )
+
+    @staticmethod
+    def _decode_json_request_object(raw_body_bytes: bytes) -> dict[str, object] | None:
+        """Decode raw_body_bytes as a UTF-8 JSON object, or return None when malformed."""
+        if not raw_body_bytes:
+            return None
+        try:
+            decoded_value = json.loads(raw_body_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(decoded_value, dict):
+            return None
+        return decoded_value
+
+    @staticmethod
+    def _extract_server_endpoint(
+        request_payload: dict[str, object],
+    ) -> tuple[str, int] | None:
+        """Extract and validate (server_host, server_control_plane_port) from Host:Port text."""
+        raw_server_address = request_payload.get("server_address")
+        if not isinstance(raw_server_address, str):
+            return None
+        trimmed_address = raw_server_address.strip()
+        host_part, colon_separator, port_part = trimmed_address.rpartition(":")
+        if not colon_separator or not host_part.strip() or not port_part.strip():
+            return None
+        server_host = host_part.strip()
+        if any(character.isspace() for character in server_host):
+            return None
+        try:
+            parsed_port = int(port_part.strip())
+        except ValueError:
+            return None
+        if not (MINIMUM_VALID_NETWORK_PORT <= parsed_port <= MAXIMUM_VALID_NETWORK_PORT):
+            return None
+        return server_host, parsed_port
+
+    @staticmethod
+    def _close_socket_quietly(target_socket: socket.socket) -> None:
+        """Close a raw socket while ignoring already-closed OS errors."""
+        try:
+            target_socket.close()
+        except OSError:
+            pass

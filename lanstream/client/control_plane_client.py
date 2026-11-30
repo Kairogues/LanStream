@@ -32,10 +32,30 @@ from lanstream.security import (
 )
 
 CLIENT_SOCKET_READ_CHUNK_SIZE_BYTES: int = 16_384
+DEFAULT_CONNECT_TIMEOUT_SECONDS: float = 5.0
 
 
 class ClientControlPlaneError(Exception):
     """Raised when the Client encounters a Control Plane transport, framing, or security error."""
+
+    def __init__(
+        self,
+        error_message: str,
+        *,
+        error_code: str = "CONTROL_PLANE_ERROR",
+    ) -> None:
+        """Record the machine-readable error_code and user-facing error_message."""
+        super().__init__(error_message)
+        self.error_code: str = error_code
+        self.error_message: str = error_message
+
+
+class ServerUnreachableError(ClientControlPlaneError):
+    """Raised when the Client cannot establish or complete a handshake with the Server."""
+
+    def __init__(self, error_message: str) -> None:
+        """Record an unreachable Server error with error_code SERVER_UNREACHABLE."""
+        super().__init__(error_message, error_code="SERVER_UNREACHABLE")
 
 
 class ClientAuthenticationError(ClientControlPlaneError):
@@ -43,9 +63,7 @@ class ClientAuthenticationError(ClientControlPlaneError):
 
     def __init__(self, error_code: str, error_message: str) -> None:
         """Record both the standardized error_code and user-facing error_message."""
-        super().__init__(error_message)
-        self.error_code: str = error_code
-        self.error_message: str = error_message
+        super().__init__(error_message, error_code=error_code)
 
 
 @dataclass(frozen=True)
@@ -65,6 +83,29 @@ class ClientSessionSnapshot:
     local_control_plane_tcp_port: int
     local_data_plane_udp_port: int
 
+    def to_dictionary(self) -> dict[str, object]:
+        """Serialize this ClientSessionSnapshot into a JSON-compatible dictionary."""
+        return {
+            "session_id": self.session_id,
+            "username": self.username,
+            "registration_status": str(self.registration_status),
+            "session_key_fingerprint": self.session_key_fingerprint,
+            "server_host": self.server_host,
+            "server_control_plane_port": self.server_control_plane_port,
+            "server_data_plane_udp_port": self.server_data_plane_udp_port,
+            "local_ip_address": self.local_ip_address,
+            "local_control_plane_tcp_port": self.local_control_plane_tcp_port,
+            "local_data_plane_udp_port": self.local_data_plane_udp_port,
+        }
+
+
+@dataclass(frozen=True)
+class ClientSessionEvent:
+    """Real-time Session lifecycle or presence event emitted by LanStreamClient."""
+
+    event_type: str
+    payload: dict[str, object]
+
 
 class LanStreamClient:
     """Client runtime managing raw TCP Control Plane and UDP Data Plane Session state."""
@@ -74,12 +115,14 @@ class LanStreamClient:
         *,
         control_plane_socket: socket.socket | None = None,
         data_plane_udp_socket: socket.socket | None = None,
+        connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
     ) -> None:
         """Initialize a Client with optional raw TCP/UDP socket dependency injection."""
         self._injected_control_plane_socket: socket.socket | None = control_plane_socket
         self._injected_data_plane_udp_socket: socket.socket | None = data_plane_udp_socket
         self._should_close_control_plane_socket: bool = control_plane_socket is None
         self._should_close_data_plane_udp_socket: bool = data_plane_udp_socket is None
+        self._connect_timeout_seconds: float = connect_timeout_seconds
 
         self._control_plane_socket: socket.socket | None = None
         self._data_plane_udp_socket: socket.socket | None = None
@@ -90,6 +133,7 @@ class LanStreamClient:
         self._send_lock: asyncio.Lock = asyncio.Lock()
         self._receive_loop_task: asyncio.Task[None] | None = None
         self._presence_queues: set[asyncio.Queue[tuple[OnlineUserPresence, ...]]] = set()
+        self._event_queues: set[asyncio.Queue[ClientSessionEvent]] = set()
         self._is_connected: bool = False
 
     @property
@@ -114,6 +158,40 @@ class LanStreamClient:
         if self._online_users:
             subscriber_queue.put_nowait(self._online_users)
         return subscriber_queue
+
+    def subscribe_client_events(self) -> asyncio.Queue[ClientSessionEvent]:
+        """Create and register an asyncio.Queue receiving live ClientSessionEvent updates."""
+        subscriber_queue: asyncio.Queue[ClientSessionEvent] = asyncio.Queue()
+        self._event_queues.add(subscriber_queue)
+        return subscriber_queue
+
+    def unsubscribe_client_events(
+        self,
+        subscriber_queue: asyncio.Queue[ClientSessionEvent],
+    ) -> None:
+        """Remove a previously registered ClientSessionEvent subscriber queue."""
+        self._event_queues.discard(subscriber_queue)
+
+    def _publish_client_event(
+        self,
+        event_type: str,
+        payload: dict[str, object],
+    ) -> None:
+        """Broadcast a ClientSessionEvent to all registered event subscribers."""
+        published_event = ClientSessionEvent(event_type=event_type, payload=payload)
+        for subscriber_queue in list(self._event_queues):
+            subscriber_queue.put_nowait(published_event)
+
+    @staticmethod
+    def _build_disconnected_event_payload(disconnect_reason: str) -> dict[str, object]:
+        """Construct the standardized session_disconnected event payload."""
+        return {
+            "reason": disconnect_reason,
+            "is_connected": False,
+            "is_encrypted": False,
+            "session": None,
+            "online_users": [],
+        }
 
     async def __aenter__(self) -> LanStreamClient:
         """Enter async context management for automatic Session cleanup."""
@@ -147,10 +225,18 @@ class LanStreamClient:
         self._control_plane_socket = control_plane_socket
 
         try:
-            await event_loop.sock_connect(
-                control_plane_socket,
-                (server_host, server_control_plane_port),
-            )
+            try:
+                await asyncio.wait_for(
+                    event_loop.sock_connect(
+                        control_plane_socket,
+                        (server_host, server_control_plane_port),
+                    ),
+                    timeout=self._connect_timeout_seconds,
+                )
+            except (ConnectionRefusedError, TimeoutError, socket.gaierror, OSError) as connect_error:
+                raise ServerUnreachableError(
+                    f"Unable to reach Server at {server_host}:{server_control_plane_port}."
+                ) from connect_error
             local_socket_address = control_plane_socket.getsockname()
             local_ip_address = str(local_socket_address[0])
             local_control_plane_tcp_port = int(local_socket_address[1])
@@ -159,10 +245,19 @@ class LanStreamClient:
             self._data_plane_udp_socket = data_plane_udp_socket
             local_data_plane_udp_port = int(data_plane_udp_socket.getsockname()[1])
 
-            session_cipher, server_data_plane_udp_port = await self._perform_client_handshake(
-                event_loop=event_loop,
-                control_plane_socket=control_plane_socket,
-            )
+            try:
+                session_cipher, server_data_plane_udp_port = await asyncio.wait_for(
+                    self._perform_client_handshake(
+                        event_loop=event_loop,
+                        control_plane_socket=control_plane_socket,
+                    ),
+                    timeout=self._connect_timeout_seconds,
+                )
+            except TimeoutError as handshake_timeout_error:
+                raise ServerUnreachableError(
+                    "Timed out waiting for Server handshake at "
+                    f"{server_host}:{server_control_plane_port}."
+                ) from handshake_timeout_error
             self._session_cipher = session_cipher
 
             auth_request_bytes = encode_encrypted_control_plane_frame(
@@ -174,12 +269,18 @@ class LanStreamClient:
                 },
                 session_cipher=session_cipher,
             )
-            await event_loop.sock_sendall(control_plane_socket, auth_request_bytes)
+            await asyncio.wait_for(
+                event_loop.sock_sendall(control_plane_socket, auth_request_bytes),
+                timeout=self._connect_timeout_seconds,
+            )
 
             try:
-                raw_response_frame = await self._read_next_raw_frame(
-                    event_loop=event_loop,
-                    control_plane_socket=control_plane_socket,
+                raw_response_frame = await asyncio.wait_for(
+                    self._read_next_raw_frame(
+                        event_loop=event_loop,
+                        control_plane_socket=control_plane_socket,
+                    ),
+                    timeout=self._connect_timeout_seconds,
                 )
                 if raw_response_frame is None:
                     raise ClientControlPlaneError(
@@ -189,6 +290,11 @@ class LanStreamClient:
                     raw_frame=raw_response_frame,
                     session_cipher=session_cipher,
                 )
+            except TimeoutError as authentication_timeout_error:
+                raise ServerUnreachableError(
+                    "Timed out waiting for Server authentication response at "
+                    f"{server_host}:{server_control_plane_port}."
+                ) from authentication_timeout_error
             except ProtocolFrameError as frame_error:
                 await self._send_protocol_error_quietly(event_loop, control_plane_socket)
                 raise ClientControlPlaneError(str(frame_error)) from frame_error
@@ -214,6 +320,14 @@ class LanStreamClient:
             )
             self._session_snapshot = snapshot
             self._is_connected = True
+            self._publish_client_event(
+                "session_connected",
+                {
+                    "is_connected": True,
+                    "is_encrypted": snapshot.is_encrypted,
+                    "session": snapshot.to_dictionary(),
+                },
+            )
             self._receive_loop_task = event_loop.create_task(
                 self._run_control_plane_receive_loop()
             )
@@ -253,6 +367,11 @@ class LanStreamClient:
             self._receive_loop_task = None
 
         self._reset_session_resources()
+        if has_active_connection:
+            self._publish_client_event(
+                "session_disconnected",
+                self._build_disconnected_event_payload(str(DisconnectReason.USER_REQUESTED)),
+            )
 
     def _prepare_control_plane_socket(self) -> socket.socket:
         """Return an explicit non-blocking raw TCP socket for the Control Plane."""
@@ -416,6 +535,7 @@ class LanStreamClient:
         if control_plane_socket is None or session_cipher is None:
             return
 
+        disconnect_reason = "server_disconnected"
         try:
             while self._is_connected:
                 raw_frame = await self._read_next_raw_frame(
@@ -444,8 +564,17 @@ class LanStreamClient:
                     self._online_users = parsed_presence
                     for subscriber_queue in list(self._presence_queues):
                         subscriber_queue.put_nowait(parsed_presence)
+                    self._publish_client_event(
+                        "presence_update",
+                        {
+                            "online_users": [
+                                presence_entry.to_dictionary()
+                                for presence_entry in parsed_presence
+                            ],
+                        },
+                    )
                 elif raw_frame.header.message_type == ControlPlaneMessageType.DISCONNECT:
-                    validate_disconnect_payload(payload_dictionary)
+                    disconnect_reason = str(validate_disconnect_payload(payload_dictionary))
                     break
                 elif raw_frame.header.message_type == ControlPlaneMessageType.ERROR:
                     break
@@ -466,8 +595,14 @@ class LanStreamClient:
         ):
             pass
         finally:
+            is_unexpected_disconnect = self._is_connected
             self._is_connected = False
             self._reset_session_resources()
+            if is_unexpected_disconnect:
+                self._publish_client_event(
+                    "session_disconnected",
+                    self._build_disconnected_event_payload(disconnect_reason),
+                )
 
     async def _send_protocol_error_quietly(
         self,

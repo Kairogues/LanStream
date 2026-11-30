@@ -3,14 +3,207 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>LanStream</title>
+  <title>LanStream — LAN Collaboration Workspace</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <main id="lanstream-workspace">
-    <h1>LanStream</h1>
-    <p>Localhost UI Bridge workspace placeholder.</p>
-  </main>
+  <div id="lanstream-application" class="application-shell">
+    <!-- Connection & Authentication View -->
+    <section id="auth-view" class="auth-stage" aria-label="Connect and Sign In">
+      <div class="auth-card">
+        <header class="auth-card-header">
+          <div class="brand-lockup">
+            <div class="brand-mark" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+                <path d="M2 17l10 5 10-5"></path>
+                <path d="M2 12l10 5 10-5"></path>
+              </svg>
+            </div>
+            <div>
+              <h1 class="brand-title">LanStream</h1>
+              <p class="brand-subtitle">Encrypted LAN Collaboration Workspace</p>
+            </div>
+          </div>
+          <span class="bridge-pill mono-text" id="auth-bridge-status">UI Bridge · Local</span>
+        </header>
+
+        <div id="auth-error-banner" class="alert-banner alert-error" role="alert" hidden></div>
+        <div id="auth-notice-banner" class="alert-banner alert-notice" role="status" hidden></div>
+
+        <form id="connect-form" class="auth-form" novalidate>
+          <div class="form-field">
+            <label for="server-address-input" class="field-label">Server Address <span class="label-hint">(Host:Port)</span></label>
+            <input
+              id="server-address-input"
+              name="server_address"
+              type="text"
+              class="text-input mono-text"
+              placeholder="127.0.0.1:9000"
+              autocomplete="off"
+              spellcheck="false"
+              required
+            >
+          </div>
+
+          <div class="form-field">
+            <label for="username-input" class="field-label">Username</label>
+            <input
+              id="username-input"
+              name="username"
+              type="text"
+              class="text-input"
+              placeholder="e.g. alice"
+              maxlength="32"
+              autocomplete="username"
+              required
+            >
+          </div>
+
+          <div class="form-field">
+            <label for="password-input" class="field-label">Password</label>
+            <input
+              id="password-input"
+              name="password"
+              type="password"
+              class="text-input"
+              placeholder="Enter password"
+              autocomplete="current-password"
+              required
+            >
+            <p class="field-helper">
+              New usernames register automatically on first sign-in. Credentials are protected with X25519 + AES-256-GCM.
+            </p>
+          </div>
+
+          <button id="connect-button" type="submit" class="primary-button">
+            Connect &amp; Sign In
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Authenticated Workspace View -->
+    <section id="workspace-view" class="workspace-grid" aria-label="LanStream Workspace" hidden>
+      <aside class="workspace-sidebar" aria-label="Session and Online Users">
+        <div class="sidebar-top">
+          <div class="sidebar-brand-row">
+            <div class="brand-lockup brand-lockup-compact">
+              <div class="brand-mark brand-mark-small" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+                  <path d="M2 17l10 5 10-5"></path>
+                  <path d="M2 12l10 5 10-5"></path>
+                </svg>
+              </div>
+              <span class="sidebar-brand-name">LanStream</span>
+            </div>
+            <span id="sse-status-pill" class="live-status-pill">Live</span>
+          </div>
+
+          <div id="encrypted-session-badge" class="encrypted-badge-card" aria-label="Encrypted Session Status">
+            <div class="encrypted-badge-title-row">
+              <svg class="encrypted-lock-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+              </svg>
+              <span class="encrypted-badge-label">Encrypted Session</span>
+              <span class="encrypted-cipher-tag mono-text">AES-256-GCM</span>
+            </div>
+            <div class="encrypted-fingerprint-row">
+              <span class="fingerprint-caption">Key Fingerprint</span>
+              <code id="session-fingerprint-value" class="mono-text fingerprint-code">----</code>
+            </div>
+          </div>
+
+          <div class="current-user-card" aria-label="Current User Identity">
+            <div class="avatar-wrapper">
+              <div id="current-user-avatar" class="user-avatar user-avatar-self" aria-hidden="true">--</div>
+              <span class="online-status-dot" aria-hidden="true"></span>
+            </div>
+            <div class="current-user-meta">
+              <div class="current-user-name-row">
+                <span id="current-user-name" class="current-user-name">User</span>
+                <span id="current-user-status-pill" class="registration-pill">Active</span>
+              </div>
+              <div id="current-user-endpoint" class="endpoint-subtitle mono-text">127.0.0.1 · UDP 0</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="sidebar-section-header">
+          <h2 class="sidebar-section-title">Online Users</h2>
+          <span id="online-users-count" class="count-pill mono-text">0</span>
+        </div>
+
+        <ul id="online-users-list" class="online-users-list" aria-live="polite"></ul>
+
+        <footer class="sidebar-footer">
+          <button id="disconnect-button" type="button" class="disconnect-button">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+              <polyline points="16 17 21 12 16 7"></polyline>
+              <line x1="21" y1="12" x2="9" y2="12"></line>
+            </svg>
+            Disconnect
+          </button>
+        </footer>
+      </aside>
+
+      <main class="workspace-main">
+        <header class="workspace-topbar">
+          <div class="topbar-title-group">
+            <h2 class="topbar-title">Active Session Overview</h2>
+            <span class="topbar-separator" aria-hidden="true">/</span>
+            <span id="connected-server-endpoint" class="topbar-endpoint mono-text">127.0.0.1:9000</span>
+          </div>
+          <div class="topbar-telemetry-pills">
+            <span class="telemetry-pill">
+              <span class="telemetry-pill-label">Control Plane</span>
+              <code id="control-plane-port-value" class="mono-text">TCP</code>
+            </span>
+            <span class="telemetry-pill">
+              <span class="telemetry-pill-label">Data Plane</span>
+              <code id="server-udp-port-value" class="mono-text">UDP</code>
+            </span>
+          </div>
+        </header>
+
+        <div class="workspace-stage">
+          <div class="session-metrics-grid">
+            <article class="metric-card">
+              <span class="metric-label">Session ID</span>
+              <strong id="metric-session-id" class="metric-value mono-text">#0</strong>
+              <span class="metric-caption">Authenticated Control Plane binding</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Local UDP Endpoint</span>
+              <strong id="metric-local-udp" class="metric-value mono-text">127.0.0.1:0</strong>
+              <span class="metric-caption">Registered Data Plane socket</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Online Users</span>
+              <strong id="metric-online-count" class="metric-value mono-text">0</strong>
+              <span class="metric-caption">Synchronized live via SSE</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Session Encryption</span>
+              <strong class="metric-value metric-value-emerald">X25519 + GCM</strong>
+              <span class="metric-caption">Per-Session HKDF-SHA256 key</span>
+            </article>
+          </div>
+
+          <section class="presence-stage-card">
+            <h3 class="stage-card-title">Connected to LanStream Server</h3>
+            <p class="stage-card-description">
+              Your encrypted TCP <strong>Control Plane</strong> Session is active and receiving live presence broadcasts through the local raw-socket HTTP/1.1 <strong>UI Bridge</strong>. Open another <strong>Client</strong> on a separate localhost port to observe real-time joins and disconnects side by side.
+            </p>
+          </section>
+        </div>
+      </main>
+    </section>
+  </div>
+
   <script src="/application.js" defer></script>
 </body>
 </html>

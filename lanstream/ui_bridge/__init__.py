@@ -2,10 +2,48 @@
 
 from __future__ import annotations
 
-DEFAULT_UI_BRIDGE_PORT: int = 8081
-LOCALHOST_BIND_ADDRESS: str = "127.0.0.1"
+from lanstream.ui_bridge.http_protocol import (
+    HTTP_HEADER_TERMINATOR_BYTES,
+    MAXIMUM_HTTP_BODY_SIZE_BYTES,
+    MAXIMUM_HTTP_HEADER_SIZE_BYTES,
+    HttpProtocolError,
+    HttpRequest,
+    HttpRequestHead,
+    HttpResponse,
+    build_json_http_response,
+    build_sse_stream_response_header_bytes,
+    format_sse_event_bytes,
+    format_sse_keepalive_comment_bytes,
+    parse_http_request_head,
+    serialize_http_response,
+)
+from lanstream.ui_bridge.server import (
+    DEFAULT_UI_BRIDGE_PORT,
+    LOCALHOST_BIND_ADDRESS,
+    UiBridgeClientProtocol,
+    UiBridgeServer,
+    UiBridgeSessionEventProtocol,
+    UiBridgeSessionSnapshotProtocol,
+)
 
 __all__: list[str] = [
     "DEFAULT_UI_BRIDGE_PORT",
+    "HTTP_HEADER_TERMINATOR_BYTES",
+    "HttpProtocolError",
+    "HttpRequest",
+    "HttpRequestHead",
+    "HttpResponse",
     "LOCALHOST_BIND_ADDRESS",
+    "MAXIMUM_HTTP_BODY_SIZE_BYTES",
+    "MAXIMUM_HTTP_HEADER_SIZE_BYTES",
+    "UiBridgeClientProtocol",
+    "UiBridgeServer",
+    "UiBridgeSessionEventProtocol",
+    "UiBridgeSessionSnapshotProtocol",
+    "build_json_http_response",
+    "build_sse_stream_response_header_bytes",
+    "format_sse_event_bytes",
+    "format_sse_keepalive_comment_bytes",
+    "parse_http_request_head",
+    "serialize_http_response",
 ]

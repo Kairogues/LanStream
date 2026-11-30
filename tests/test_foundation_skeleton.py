@@ -82,6 +82,17 @@ def test_seven_domain_modules_import_cleanly() -> None:
         imported_module = importlib.import_module(domain_module_name)
         assert imported_module is not None
 
+    # Verify lanstream.ui_bridge imports cleanly in isolation without circular dependency errors.
+    isolated_import_process = subprocess.run(
+        [sys.executable, "-c", "import lanstream.ui_bridge"],
+        cwd=REPOSITORY_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert isolated_import_process.returncode == 0, isolated_import_process.stderr
+
     web_ui_module = importlib.import_module("lanstream.web_ui")
     assets_directory: Path = web_ui_module.WEB_UI_ASSETS_DIRECTORY
     assert assets_directory.is_dir()
@@ -190,18 +201,50 @@ def test_client_entrypoint_starts_cleanly_and_binds_localhost_ui_bridge() -> Non
     assert "--server-port" in help_process.stdout
     assert "--download-dir" in help_process.stdout
 
-    startup_process = run_entrypoint_subprocess(
-        client_script_path,
-        "--ui-port",
-        "8082",
-        "--server-host",
-        "127.0.0.1",
-        "--server-port",
-        "9100",
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as port_probe_socket:
+        port_probe_socket.bind(("127.0.0.1", 0))
+        ephemeral_ui_port = int(port_probe_socket.getsockname()[1])
+
+    client_process = subprocess.Popen(
+        [
+            sys.executable,
+            str(client_script_path),
+            "--ui-port",
+            str(ephemeral_ui_port),
+            "--server-host",
+            "127.0.0.1",
+            "--server-port",
+            "9100",
+        ],
+        cwd=REPOSITORY_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-    assert startup_process.returncode == 0
-    assert "LanStream Client" in startup_process.stdout
-    assert "127.0.0.1:8082" in startup_process.stdout
+    try:
+        assert client_process.stdout is not None
+        startup_banner_line = client_process.stdout.readline()
+        assert "LanStream Client" in startup_banner_line
+        assert f"127.0.0.1:{ephemeral_ui_port}" in startup_banner_line
+
+        with socket.create_connection(
+            ("127.0.0.1", ephemeral_ui_port),
+            timeout=3.0,
+        ) as http_probe_socket:
+            http_probe_socket.sendall(
+                (
+                    "GET /api/events HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{ephemeral_ui_port}\r\n"
+                    "Accept: text/event-stream\r\n\r\n"
+                ).encode("ascii")
+            )
+            raw_http_response = http_probe_socket.recv(4096)
+            assert raw_http_response.startswith(b"HTTP/1.1 200 OK\r\n")
+            assert b"text/event-stream" in raw_http_response
+            assert b'"server_control_plane_port":9100' in raw_http_response
+    finally:
+        client_process.terminate()
+        client_process.wait(timeout=5)
 
     invalid_port_process = run_entrypoint_subprocess(
         client_script_path,
