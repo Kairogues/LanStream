@@ -15,8 +15,10 @@ from lanstream.server.entrypoint import (
     run_server_cli,
     run_server_coroutine,
 )
+from lanstream.server.file_transfer_coordinator import ServerFileTransferCoordinator
 from lanstream.server.session_registry import ActiveSession, SessionRegistry
 from lanstream.server.storage import (
+    FILES_STORAGE_SUBDIRECTORY_NAME,
     HISTORY_STORAGE_FILENAME,
     USERS_STORAGE_FILENAME,
     InvalidUserPasswordError,
@@ -29,11 +31,13 @@ __all__: list[str] = [
     "DEFAULT_MAXIMUM_HISTORY_MESSAGES_PER_THREAD_COUNT",
     "DEFAULT_SERVER_BIND_ADDRESS",
     "DEFAULT_SERVER_STORAGE_DIRECTORY",
+    "FILES_STORAGE_SUBDIRECTORY_NAME",
     "HISTORY_STORAGE_FILENAME",
     "InvalidUserPasswordError",
     "LanStreamServer",
     "PersistedUserRecord",
     "ServerConfiguration",
+    "ServerFileTransferCoordinator",
     "ServerStorage",
     "SessionRegistry",
     "USERS_STORAGE_FILENAME",

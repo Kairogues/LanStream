@@ -8,6 +8,7 @@ import socket
 
 from lanstream.protocol import (
     ControlPlaneMessageType,
+    FIRST_SERVER_FILE_TRANSFER_STREAM_ID,
     OnlineUserPresence,
     RegistrationStatus,
     encode_encrypted_control_plane_frame,
@@ -28,11 +29,21 @@ class ActiveSession:
     data_plane_udp_port: int
     session_cipher: AesGcmSessionCipher
     data_plane_link: DataPlaneSessionLink | None = field(default=None, repr=False)
+    _next_outbound_download_stream_id: int = field(
+        default=FIRST_SERVER_FILE_TRANSFER_STREAM_ID,
+        repr=False,
+    )
     _send_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     _has_sent_auth_response: asyncio.Event = field(
         default_factory=asyncio.Event,
         repr=False,
     )
+
+    def allocate_outbound_download_stream_id(self) -> int:
+        """Allocate a monotonic odd Stream identifier (`3, 5, 7, ...`) for Server -> Client downloads."""
+        allocated_stream_id = self._next_outbound_download_stream_id
+        self._next_outbound_download_stream_id += 2
+        return allocated_stream_id
 
     @property
     def session_key_fingerprint(self) -> str:

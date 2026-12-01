@@ -19,6 +19,7 @@ from lanstream.protocol import (
     ControlPlaneMessageType,
     DataPlanePacketError,
     DisconnectReason,
+    FileCardRecord,
     OnlineUserPresence,
     ProtocolFrameError,
     RawControlPlaneFrame,
@@ -40,10 +41,12 @@ from lanstream.security import (
     EphemeralX25519Handshake,
 )
 from lanstream.server.configuration import ServerConfiguration
+from lanstream.server.file_transfer_coordinator import ServerFileTransferCoordinator
 from lanstream.server.session_registry import ActiveSession, SessionRegistry
 from lanstream.server.storage import InvalidUserPasswordError, ServerStorage
 from lanstream.transport import (
     DataPlaneSessionLink,
+    DeliveredFileStreamSegment,
     DeliveredStreamMessage,
     disable_windows_udp_connection_reset,
 )
@@ -147,6 +150,12 @@ class LanStreamServer:
             ),
         )
         self._session_registry: SessionRegistry = SessionRegistry()
+        self._file_transfer_coordinator: ServerFileTransferCoordinator = (
+            ServerFileTransferCoordinator(
+                server_storage=self._server_storage,
+                on_file_card_committed=self._publish_file_card_notification,
+            )
+        )
         self._presence_broadcast_lock: asyncio.Lock = asyncio.Lock()
         self._inbound_chat_routing_queue: asyncio.Queue[
             tuple[ActiveSession, ChatMessageRecord]
@@ -342,6 +351,8 @@ class LanStreamServer:
             self._chat_routing_worker_task.cancel()
             await asyncio.gather(self._chat_routing_worker_task, return_exceptions=True)
             self._chat_routing_worker_task = None
+
+        await self._file_transfer_coordinator.stop_all()
 
         event_loop = asyncio.get_running_loop()
         active_sessions = self._session_registry.list_active_sessions()
@@ -626,6 +637,9 @@ class LanStreamServer:
         finally:
             removed_session: ActiveSession | None = None
             if active_session is not None:
+                await self._file_transfer_coordinator.abort_session_transfers(
+                    active_session.session_id
+                )
                 if active_session.data_plane_link is not None:
                     await active_session.data_plane_link.stop()
                 removed_session = self._session_registry.remove_session(
@@ -659,6 +673,16 @@ class LanStreamServer:
                 if raw_frame.header.message_type == ControlPlaneMessageType.DISCONNECT:
                     validate_disconnect_payload(decoded_payload)
                     break
+                if (
+                    raw_frame.header.message_type
+                    == ControlPlaneMessageType.REQUEST_FILE_DOWNLOAD
+                ):
+                    await self._file_transfer_coordinator.handle_download_request(
+                        event_loop=pending_channel.event_loop,
+                        requesting_session=active_session,
+                        raw_file_id=decoded_payload.get("file_id"),
+                    )
+                    continue
                 raise ProtocolFrameError(
                     f"Unexpected Control Plane message {raw_frame.header.message_type.name} "
                     "on active Session."
@@ -819,6 +843,23 @@ class LanStreamServer:
                     delivered_message,
                 )
             ),
+            on_file_stream_segment=(
+                lambda delivered_segment, bound_session=active_session: (
+                    self._handle_delivered_session_file_segment(
+                        bound_session,
+                        delivered_segment,
+                    )
+                )
+            ),
+            on_stream_reset=(
+                lambda reset_stream_id, reset_record, bound_session=active_session: (
+                    self._file_transfer_coordinator.handle_inbound_stream_reset(
+                        bound_session,
+                        reset_stream_id,
+                        reset_record,
+                    )
+                )
+            ),
         )
         active_session.data_plane_link = session_data_plane_link
         try:
@@ -844,6 +885,62 @@ class LanStreamServer:
             raise
 
         return active_session
+
+    def _handle_delivered_session_file_segment(
+        self,
+        source_session: ActiveSession,
+        delivered_segment: DeliveredFileStreamSegment,
+    ) -> None:
+        """Route ordered Client upload segments (`even stream_id >= 2`) to the File Transfer coordinator."""
+        if not self._is_running:
+            return
+        self._file_transfer_coordinator.handle_inbound_file_segment(
+            source_session,
+            delivered_segment,
+        )
+
+    async def _publish_file_card_notification(
+        self,
+        file_card_record: FileCardRecord,
+    ) -> None:
+        """Broadcast a Global Room File Card or forward a Direct Message File Card over TCP."""
+        if not self._is_running or self._is_stopping:
+            return
+        event_loop = asyncio.get_running_loop()
+        wire_payload = file_card_record.to_wire_dictionary()
+
+        if file_card_record.scope == ChatScope.GLOBAL:
+            target_sessions = self._session_registry.list_active_sessions()
+        else:
+            target_sessions = []
+            sender_session = self._session_registry.get_session_by_username(
+                file_card_record.sender_username
+            )
+            if sender_session is not None:
+                target_sessions.append(sender_session)
+            if (
+                file_card_record.recipient_username is not None
+                and file_card_record.recipient_username != file_card_record.sender_username
+            ):
+                recipient_session = self._session_registry.get_session_by_username(
+                    file_card_record.recipient_username
+                )
+                if recipient_session is not None:
+                    target_sessions.append(recipient_session)
+
+        if not target_sessions:
+            return
+        await asyncio.gather(
+            *(
+                target_session.send_encrypted_frame(
+                    event_loop=event_loop,
+                    message_type=ControlPlaneMessageType.FILE_CARD_NOTIFY,
+                    payload_dictionary=wire_payload,
+                )
+                for target_session in target_sessions
+            ),
+            return_exceptions=True,
+        )
 
     async def _broadcast_presence_update(self) -> None:
         """Broadcast the current online Users snapshot to every active Session."""

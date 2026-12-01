@@ -44,9 +44,12 @@
   const metricOnlineCountElement = document.getElementById("metric-online-count");
 
   const conversationFeedElement = document.getElementById("conversation-feed");
+  const fileDropOverlayElement = document.getElementById("file-drop-overlay");
   const messageListElement = document.getElementById("message-list");
   const composerErrorBannerElement = document.getElementById("composer-error-banner");
   const messageComposerFormElement = document.getElementById("message-composer-form");
+  const fileUploadInputElement = document.getElementById("file-upload-input");
+  const attachFileButtonElement = document.getElementById("attach-file-button");
   const messageBodyInputElement = document.getElementById("message-body-input");
   const sendMessageButtonElement = document.getElementById("send-message-button");
 
@@ -78,6 +81,8 @@
     onlineUsers: [],
     globalRoomMessages: [],
     directMessagesByUsername: {},
+    fileCardsById: {},
+    fileCardOrder: [],
     knownDirectUsernames: [],
     activeThread: {
       scope: "global",
@@ -89,6 +94,8 @@
     },
     hasPrefilledServerAddress: false,
     isDiscoveringServers: false,
+    isUploadingFile: false,
+    dragEnterDepthCount: 0,
   };
 
   function computeUserInitials(username) {
@@ -125,6 +132,17 @@
       minute: "2-digit",
       second: "2-digit",
     });
+  }
+
+  function formatByteSize(byteCountValue) {
+    const safeBytes = Math.max(0, Number(byteCountValue) || 0);
+    if (safeBytes < 1024) {
+      return `${safeBytes} B`;
+    }
+    if (safeBytes < 1024 * 1024) {
+      return `${(safeBytes / 1024).toFixed(1)} KB`;
+    }
+    return `${(safeBytes / (1024 * 1024)).toFixed(2)} MB`;
   }
 
   function setAuthBanner(activeBannerElement, inactiveBannerElement, bannerMessage) {
@@ -405,10 +423,46 @@
   function resetChatWorkspaceState() {
     workspaceState.globalRoomMessages = [];
     workspaceState.directMessagesByUsername = {};
+    workspaceState.fileCardsById = {};
+    workspaceState.fileCardOrder = [];
     workspaceState.knownDirectUsernames = [];
     workspaceState.activeThread = { scope: "global", otherUsername: null };
     workspaceState.unreadCounts = { global: 0, direct: {} };
+    workspaceState.dragEnterDepthCount = 0;
+    fileDropOverlayElement.hidden = true;
     showComposerErrorMessage("");
+  }
+
+  function upsertFileCardRecord(incomingCard) {
+    if (!incomingCard || !incomingCard.file_id) {
+      return false;
+    }
+    const fileId = String(incomingCard.file_id);
+    const hadExisting = Boolean(workspaceState.fileCardsById[fileId]);
+    const previousRecord = workspaceState.fileCardsById[fileId] || {};
+    workspaceState.fileCardsById[fileId] = {
+      ...previousRecord,
+      ...incomingCard,
+    };
+    if (!hadExisting) {
+      workspaceState.fileCardOrder.push(fileId);
+    }
+    if (incomingCard.scope === "direct") {
+      const otherUsername = resolveOtherUsernameForDirectMessage(incomingCard);
+      if (otherUsername) {
+        ensureDirectUsernameRegistered(otherUsername);
+      }
+    }
+    return !hadExisting;
+  }
+
+  function applyFileCardsHistory(fileCardsList) {
+    if (!Array.isArray(fileCardsList)) {
+      return;
+    }
+    fileCardsList.forEach((fileCardEntry) => {
+      upsertFileCardRecord(fileCardEntry);
+    });
   }
 
   function applyConversationHistory(globalMessages, directMessagesMap) {
@@ -670,6 +724,248 @@
     return badgeElement;
   }
 
+  function doesFileCardMatchActiveThread(fileCardRecord) {
+    if (!fileCardRecord) {
+      return false;
+    }
+    if (
+      workspaceState.activeThread.scope === "direct" &&
+      workspaceState.activeThread.otherUsername
+    ) {
+      if (fileCardRecord.scope !== "direct") {
+        return false;
+      }
+      const otherUsername = resolveOtherUsernameForDirectMessage(fileCardRecord);
+      return otherUsername === workspaceState.activeThread.otherUsername;
+    }
+    return fileCardRecord.scope === "global";
+  }
+
+  function populateFileCardInnerContent(cardContainerElement, fileCardRecord) {
+    cardContainerElement.textContent = "";
+
+    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    const isSelfSender = fileCardRecord.sender_username === activeUsername;
+    const transferState = String(fileCardRecord.transfer_state || "available");
+    const totalBytes = Math.max(0, Number(fileCardRecord.file_size_bytes) || 0);
+    const transferredBytes = Math.max(0, Number(fileCardRecord.transferred_bytes) || 0);
+    const totalChunks = Math.max(0, Number(fileCardRecord.total_chunk_count) || 0);
+    const transferredChunks = Math.max(0, Number(fileCardRecord.transferred_chunk_count) || 0);
+    const percentageValue = Math.min(
+      100,
+      Math.max(0, Number(fileCardRecord.progress_percentage) || 0)
+    );
+    const speedMegabytesPerSecond = Math.max(
+      0,
+      Number(fileCardRecord.transfer_speed_megabytes_per_second) || 0
+    );
+    const chunkLabelText =
+      fileCardRecord.chunk_progress_label ||
+      `chunk ${transferredChunks} / ${totalChunks}`;
+
+    const headerRowElement = document.createElement("div");
+    headerRowElement.className = "message-header-row";
+
+    const senderElement = document.createElement("span");
+    senderElement.className = "message-sender";
+    senderElement.textContent = isSelfSender
+      ? `${fileCardRecord.sender_username} (You)`
+      : fileCardRecord.sender_username;
+
+    const timestampElement = document.createElement("time");
+    timestampElement.className = "message-timestamp mono-text";
+    timestampElement.dateTime = String(fileCardRecord.uploaded_at_iso || "");
+    timestampElement.textContent = formatMessageTimestamp(fileCardRecord.uploaded_at_iso);
+
+    const streamTagElement = document.createElement("span");
+    streamTagElement.className = "file-card-stream-pill mono-text";
+    streamTagElement.textContent = fileCardRecord.stream_id
+      ? `UDP Stream ${fileCardRecord.stream_id}`
+      : "On-Demand File Card";
+
+    headerRowElement.appendChild(senderElement);
+    headerRowElement.appendChild(timestampElement);
+    headerRowElement.appendChild(streamTagElement);
+
+    const topRowElement = document.createElement("div");
+    topRowElement.className = "file-card-top-row";
+
+    const titleGroupElement = document.createElement("div");
+    titleGroupElement.className = "file-card-title-group";
+
+    const filenameElement = document.createElement("div");
+    filenameElement.className = "file-card-filename";
+    filenameElement.textContent = String(fileCardRecord.filename || "file");
+
+    const metaLineElement = document.createElement("div");
+    metaLineElement.className = "file-card-meta-line mono-text";
+    metaLineElement.textContent = `${formatByteSize(totalBytes)} · ${totalChunks} chunks`;
+
+    titleGroupElement.appendChild(filenameElement);
+    titleGroupElement.appendChild(metaLineElement);
+    topRowElement.appendChild(titleGroupElement);
+
+    const digestRowElement = document.createElement("div");
+    digestRowElement.className = "file-card-digest-row mono-text";
+    const digestCaptionElement = document.createElement("span");
+    digestCaptionElement.textContent = "SHA-256";
+    const digestCodeElement = document.createElement("code");
+    digestCodeElement.className = "file-card-digest-code";
+    digestCodeElement.title = String(fileCardRecord.sha256_hex_digest || "");
+    digestCodeElement.textContent = String(fileCardRecord.sha256_hex_digest || "");
+    digestRowElement.appendChild(digestCaptionElement);
+    digestRowElement.appendChild(digestCodeElement);
+
+    cardContainerElement.appendChild(headerRowElement);
+    cardContainerElement.appendChild(topRowElement);
+    cardContainerElement.appendChild(digestRowElement);
+
+    const shouldShowProgress =
+      transferState === "uploading" ||
+      transferState === "downloading" ||
+      transferState === "verified" ||
+      transferredChunks > 0 ||
+      Boolean(fileCardRecord.transfer_direction);
+
+    if (shouldShowProgress) {
+      const progressSectionElement = document.createElement("div");
+      progressSectionElement.className = "file-card-progress-section";
+
+      const progressTrackElement = document.createElement("div");
+      progressTrackElement.className = "file-card-progress-track";
+      progressTrackElement.setAttribute("role", "progressbar");
+      progressTrackElement.setAttribute("aria-valuemin", "0");
+      progressTrackElement.setAttribute("aria-valuemax", "100");
+      progressTrackElement.setAttribute("aria-valuenow", String(Math.round(percentageValue)));
+
+      const progressBarElement = document.createElement("div");
+      progressBarElement.className = fileCardRecord.is_sha256_verified
+        ? "file-card-progress-bar file-card-progress-bar-verified"
+        : "file-card-progress-bar";
+      progressBarElement.style.width = `${percentageValue}%`;
+      progressTrackElement.appendChild(progressBarElement);
+
+      const metricsRowElement = document.createElement("div");
+      metricsRowElement.className = "file-card-metrics-row mono-text";
+
+      const sizeAndPercentSpan = document.createElement("span");
+      sizeAndPercentSpan.textContent =
+        `${percentageValue.toFixed(1)}% · ${formatByteSize(transferredBytes)} / ${formatByteSize(totalBytes)}`;
+
+      const speedAndChunksSpan = document.createElement("span");
+      speedAndChunksSpan.textContent =
+        `${speedMegabytesPerSecond.toFixed(2)} MB/s · ${chunkLabelText}`;
+
+      metricsRowElement.appendChild(sizeAndPercentSpan);
+      metricsRowElement.appendChild(speedAndChunksSpan);
+
+      progressSectionElement.appendChild(progressTrackElement);
+      progressSectionElement.appendChild(metricsRowElement);
+      cardContainerElement.appendChild(progressSectionElement);
+    }
+
+    const actionsRowElement = document.createElement("div");
+    actionsRowElement.className = "file-card-actions-row";
+
+    const statusGroupElement = document.createElement("div");
+    if (fileCardRecord.is_sha256_verified) {
+      const verifiedBadgeElement = document.createElement("span");
+      verifiedBadgeElement.className = "file-card-verified-badge";
+      verifiedBadgeElement.textContent = "SHA-256 Verified";
+      statusGroupElement.appendChild(verifiedBadgeElement);
+    } else if (transferState === "interrupted") {
+      const interruptedBadgeElement = document.createElement("span");
+      interruptedBadgeElement.className = "file-card-interrupted-badge";
+      interruptedBadgeElement.textContent = "Interrupted";
+      statusGroupElement.appendChild(interruptedBadgeElement);
+    } else {
+      const statusCaptionElement = document.createElement("span");
+      statusCaptionElement.className = "file-card-status-caption";
+      if (transferState === "uploading") {
+        statusCaptionElement.textContent = "Streaming upload to Server Storage...";
+      } else if (transferState === "downloading") {
+        statusCaptionElement.textContent = "Streaming 1-to-1 UDP download...";
+      } else {
+        statusCaptionElement.textContent = "Stored in Server Storage · On-demand pull";
+      }
+      statusGroupElement.appendChild(statusCaptionElement);
+    }
+
+    actionsRowElement.appendChild(statusGroupElement);
+
+    if (fileCardRecord.is_sha256_verified) {
+      const resolvedDownloadUrl =
+        fileCardRecord.download_url ||
+        `/api/downloads/${encodeURIComponent(String(fileCardRecord.file_id || ""))}`;
+      const browserSaveLinkElement = document.createElement("a");
+      browserSaveLinkElement.className = "file-card-browser-save-button";
+      browserSaveLinkElement.href = String(resolvedDownloadUrl);
+      browserSaveLinkElement.download = String(fileCardRecord.filename || "download");
+      browserSaveLinkElement.textContent = "Save Verified File";
+      actionsRowElement.appendChild(browserSaveLinkElement);
+    } else if (transferState !== "uploading") {
+      const downloadButtonElement = document.createElement("button");
+      downloadButtonElement.type = "button";
+      downloadButtonElement.className = "file-card-download-button";
+      downloadButtonElement.disabled = transferState === "downloading";
+      downloadButtonElement.textContent =
+        transferState === "downloading" ? "Downloading..." : "Download";
+      downloadButtonElement.addEventListener("click", async () => {
+        await requestOnDemandFileDownload(String(fileCardRecord.file_id));
+      });
+      actionsRowElement.appendChild(downloadButtonElement);
+    }
+
+    cardContainerElement.appendChild(actionsRowElement);
+  }
+
+  function buildFileCardRowElement(fileCardRecord) {
+    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    const isSelfSender = fileCardRecord.sender_username === activeUsername;
+    const rowElement = document.createElement("article");
+    rowElement.className = isSelfSender ? "message-row message-row-self" : "message-row";
+    rowElement.dataset.fileId = String(fileCardRecord.file_id || "");
+
+    const avatarElement = document.createElement("div");
+    avatarElement.className = "user-avatar user-avatar-small";
+    avatarElement.setAttribute("aria-hidden", "true");
+    avatarElement.textContent = computeUserInitials(fileCardRecord.sender_username);
+    if (isSelfSender) {
+      avatarElement.classList.add("user-avatar-self");
+    } else {
+      const avatarColors = selectAvatarColors(fileCardRecord.sender_username);
+      avatarElement.style.backgroundColor = avatarColors.background;
+      avatarElement.style.borderColor = avatarColors.border;
+      avatarElement.style.color = avatarColors.foreground;
+    }
+
+    const cardElement = document.createElement("div");
+    cardElement.className = "file-card";
+    populateFileCardInnerContent(cardElement, fileCardRecord);
+
+    rowElement.appendChild(avatarElement);
+    rowElement.appendChild(cardElement);
+    return rowElement;
+  }
+
+  function updateRenderedFileCardInPlace(fileCardRecord) {
+    if (!fileCardRecord || !fileCardRecord.file_id) {
+      return false;
+    }
+    const matchingRow = messageListElement.querySelector(
+      `[data-file-id="${CSS.escape(String(fileCardRecord.file_id))}"]`
+    );
+    if (!matchingRow) {
+      return false;
+    }
+    const cardContainerElement = matchingRow.querySelector(".file-card");
+    if (!cardContainerElement) {
+      return false;
+    }
+    populateFileCardInnerContent(cardContainerElement, fileCardRecord);
+    return true;
+  }
+
   function renderConversationMessages(shouldScrollToBottom) {
     const activeUsername = workspaceState.session ? workspaceState.session.username : null;
     const activeMessages =
@@ -680,9 +976,13 @@
           ] || []
         : workspaceState.globalRoomMessages;
 
+    const activeFileCards = workspaceState.fileCardOrder
+      .map((fileId) => workspaceState.fileCardsById[fileId])
+      .filter((fileCardRecord) => doesFileCardMatchActiveThread(fileCardRecord));
+
     messageListElement.textContent = "";
 
-    if (!activeMessages.length) {
+    if (!activeMessages.length && !activeFileCards.length) {
       const emptyCardElement = document.createElement("div");
       emptyCardElement.className = "conversation-empty-state";
 
@@ -711,7 +1011,36 @@
       return;
     }
 
-    activeMessages.forEach((messageRecord) => {
+    const combinedEntries = [];
+    activeMessages.forEach((messageRecord, indexValue) => {
+      combinedEntries.push({
+        entryKind: "message",
+        isoTimestamp: String(messageRecord.sent_at_iso || ""),
+        tieBreakerOrder: indexValue,
+        record: messageRecord,
+      });
+    });
+    activeFileCards.forEach((fileCardRecord, indexValue) => {
+      combinedEntries.push({
+        entryKind: "file_card",
+        isoTimestamp: String(fileCardRecord.uploaded_at_iso || ""),
+        tieBreakerOrder: activeMessages.length + indexValue,
+        record: fileCardRecord,
+      });
+    });
+    combinedEntries.sort((leftEntry, rightEntry) => {
+      if (leftEntry.isoTimestamp !== rightEntry.isoTimestamp) {
+        return leftEntry.isoTimestamp.localeCompare(rightEntry.isoTimestamp);
+      }
+      return leftEntry.tieBreakerOrder - rightEntry.tieBreakerOrder;
+    });
+
+    combinedEntries.forEach((timelineEntry) => {
+      if (timelineEntry.entryKind === "file_card") {
+        messageListElement.appendChild(buildFileCardRowElement(timelineEntry.record));
+        return;
+      }
+      const messageRecord = timelineEntry.record;
       const isSelfSender = messageRecord.sender_username === activeUsername;
       const rowElement = document.createElement("article");
       rowElement.className = isSelfSender ? "message-row message-row-self" : "message-row";
@@ -822,6 +1151,7 @@
       snapshotPayload.global_room_messages,
       snapshotPayload.direct_messages
     );
+    applyFileCardsHistory(snapshotPayload.file_cards);
     renderWorkspaceView();
   }
 
@@ -937,9 +1267,20 @@
         historyPayload.global_room_messages,
         historyPayload.direct_messages
       );
+      applyFileCardsHistory(historyPayload.file_cards);
       renderThreadNavigation();
       renderOnlineUsersList();
       renderConversationMessages(true);
+    });
+
+    eventSource.addEventListener("file_card", (streamEvent) => {
+      const filePayload = JSON.parse(streamEvent.data);
+      handleLiveFileCardEvent(filePayload.file_card, false);
+    });
+
+    eventSource.addEventListener("file_transfer_progress", (streamEvent) => {
+      const progressPayload = JSON.parse(streamEvent.data);
+      handleLiveFileCardEvent(progressPayload.file_card, true);
     });
 
     eventSource.addEventListener("presence_update", (streamEvent) => {
@@ -976,6 +1317,120 @@
         showAuthNoticeMessage("Disconnected from Server. Sign in again when the Server is available.");
       }
     });
+  }
+
+  async function requestOnDemandFileDownload(fileId) {
+    if (!fileId) {
+      return;
+    }
+    showComposerErrorMessage("");
+    try {
+      const downloadResponse = await fetch("/api/files/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file_id: fileId }),
+      });
+      const responsePayload = await downloadResponse.json();
+      if (!downloadResponse.ok || !responsePayload.ok) {
+        showComposerErrorMessage(
+          responsePayload.message || "Unable to start on-demand File Transfer download."
+        );
+        return;
+      }
+      if (responsePayload.file_card) {
+        handleLiveFileCardEvent(responsePayload.file_card, true);
+      }
+    } catch (_downloadError) {
+      showComposerErrorMessage("Local UI Bridge is unreachable.");
+    }
+  }
+
+  async function uploadSelectedFileObject(selectedFileObject) {
+    if (!selectedFileObject || workspaceState.isUploadingFile) {
+      return;
+    }
+    if (!workspaceState.isConnected) {
+      showComposerErrorMessage("Connect to a LanStream Server before sharing files.");
+      return;
+    }
+    showComposerErrorMessage("");
+    workspaceState.isUploadingFile = true;
+    attachFileButtonElement.disabled = true;
+
+    const querySearchParams = new URLSearchParams();
+    querySearchParams.set("filename", selectedFileObject.name || "shared-file.bin");
+    if (
+      workspaceState.activeThread.scope === "direct" &&
+      workspaceState.activeThread.otherUsername
+    ) {
+      querySearchParams.set("scope", "direct");
+      querySearchParams.set(
+        "recipient_username",
+        workspaceState.activeThread.otherUsername
+      );
+    } else {
+      querySearchParams.set("scope", "global");
+    }
+
+    try {
+      const uploadResponse = await fetch(
+        `/api/files/upload?${querySearchParams.toString()}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: selectedFileObject,
+        }
+      );
+      const responsePayload = await uploadResponse.json();
+      if (!uploadResponse.ok || !responsePayload.ok) {
+        showComposerErrorMessage(
+          responsePayload.message || "Unable to start 1-to-1 UDP File Transfer."
+        );
+        return;
+      }
+      if (responsePayload.file_card) {
+        handleLiveFileCardEvent(responsePayload.file_card, false);
+      }
+    } catch (_uploadError) {
+      showComposerErrorMessage("Local UI Bridge is unreachable during file upload.");
+    } finally {
+      workspaceState.isUploadingFile = false;
+      attachFileButtonElement.disabled = false;
+      fileUploadInputElement.value = "";
+    }
+  }
+
+  function handleLiveFileCardEvent(fileCardObject, isProgressOnlyUpdate) {
+    if (!fileCardObject || typeof fileCardObject !== "object") {
+      return;
+    }
+    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    const isIncomingFromOtherUser = fileCardObject.sender_username !== activeUsername;
+    const isNewlyAdded = upsertFileCardRecord(fileCardObject);
+
+    if (isNewlyAdded && isIncomingFromOtherUser && !isProgressOnlyUpdate) {
+      if (fileCardObject.scope === "direct") {
+        const otherUsername = resolveOtherUsernameForDirectMessage(fileCardObject);
+        if (otherUsername && !isThreadCurrentlyActive("direct", otherUsername)) {
+          workspaceState.unreadCounts.direct[otherUsername] =
+            (workspaceState.unreadCounts.direct[otherUsername] || 0) + 1;
+        }
+      } else if (!isThreadCurrentlyActive("global", null)) {
+        workspaceState.unreadCounts.global += 1;
+      }
+    }
+
+    renderThreadNavigation();
+    renderOnlineUsersList();
+
+    const updatedRecord = workspaceState.fileCardsById[String(fileCardObject.file_id)];
+    if (!doesFileCardMatchActiveThread(updatedRecord)) {
+      return;
+    }
+    if (isProgressOnlyUpdate && updateRenderedFileCardInPlace(updatedRecord)) {
+      return;
+    }
+    renderConversationMessages(true);
   }
 
   async function submitOutgoingMessage() {
@@ -1028,6 +1483,64 @@
 
   globalRoomThreadButtonElement.addEventListener("click", () => {
     selectConversationThread("global", null);
+  });
+
+  attachFileButtonElement.addEventListener("click", () => {
+    if (!workspaceState.isUploadingFile) {
+      fileUploadInputElement.click();
+    }
+  });
+
+  fileUploadInputElement.addEventListener("change", async () => {
+    const pickedFile =
+      fileUploadInputElement.files && fileUploadInputElement.files[0]
+        ? fileUploadInputElement.files[0]
+        : null;
+    if (pickedFile) {
+      await uploadSelectedFileObject(pickedFile);
+    }
+  });
+
+  conversationFeedElement.addEventListener("dragenter", (dragEvent) => {
+    dragEvent.preventDefault();
+    if (!workspaceState.isConnected) {
+      return;
+    }
+    workspaceState.dragEnterDepthCount += 1;
+    fileDropOverlayElement.hidden = false;
+  });
+
+  conversationFeedElement.addEventListener("dragover", (dragEvent) => {
+    dragEvent.preventDefault();
+    if (dragEvent.dataTransfer) {
+      dragEvent.dataTransfer.dropEffect = "copy";
+    }
+  });
+
+  conversationFeedElement.addEventListener("dragleave", (dragEvent) => {
+    dragEvent.preventDefault();
+    workspaceState.dragEnterDepthCount = Math.max(
+      0,
+      workspaceState.dragEnterDepthCount - 1
+    );
+    if (workspaceState.dragEnterDepthCount === 0) {
+      fileDropOverlayElement.hidden = true;
+    }
+  });
+
+  conversationFeedElement.addEventListener("drop", async (dropEvent) => {
+    dropEvent.preventDefault();
+    workspaceState.dragEnterDepthCount = 0;
+    fileDropOverlayElement.hidden = true;
+    const droppedFile =
+      dropEvent.dataTransfer &&
+      dropEvent.dataTransfer.files &&
+      dropEvent.dataTransfer.files[0]
+        ? dropEvent.dataTransfer.files[0]
+        : null;
+    if (droppedFile) {
+      await uploadSelectedFileObject(droppedFile);
+    }
   });
 
   messageComposerFormElement.addEventListener("submit", async (submitEvent) => {

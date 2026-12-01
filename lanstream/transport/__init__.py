@@ -18,6 +18,16 @@ from lanstream.transport.data_plane_link import (
     DataPlaneTelemetrySnapshot,
     disable_windows_udp_connection_reset,
 )
+from lanstream.transport.file_chunk_io import (
+    STREAMING_HASH_READ_BUFFER_BYTES,
+    close_and_unlink_part_file_sync,
+    compute_streaming_file_size_and_sha256_sync,
+    flush_and_close_file_sync,
+    open_part_file_for_write_sync,
+    read_file_chunk_batch_sync,
+    verify_and_replace_part_file_sync,
+    write_file_chunk_batch_sync,
+)
 from lanstream.transport.round_trip_time_estimator import (
     CLOCK_GRANULARITY_SECONDS,
     INITIAL_RETRANSMISSION_TIMEOUT_SECONDS,
@@ -29,6 +39,7 @@ from lanstream.transport.selective_acknowledgment import (
     FAST_RETRANSMIT_DUPLICATE_ACKNOWLEDGMENT_THRESHOLD_COUNT,
     SELECTIVE_ACKNOWLEDGMENT_WINDOW_BITS_COUNT,
     AcknowledgmentProcessingOutcome,
+    DeliveredFileStreamSegment,
     DeliveredStreamMessage,
     OutboundStreamSegment,
     StreamReceiveBuffer,
@@ -46,6 +57,7 @@ __all__: list[str] = [
     "DataPlaneLinkClosedError",
     "DataPlaneSessionLink",
     "DataPlaneTelemetrySnapshot",
+    "DeliveredFileStreamSegment",
     "DeliveredStreamMessage",
     "FAST_RETRANSMIT_DUPLICATE_ACKNOWLEDGMENT_THRESHOLD_COUNT",
     "INITIAL_CONGESTION_WINDOW_PACKETS",
@@ -57,7 +69,15 @@ __all__: list[str] = [
     "MINIMUM_RETRANSMISSION_TIMEOUT_SECONDS",
     "OutboundStreamSegment",
     "SELECTIVE_ACKNOWLEDGMENT_WINDOW_BITS_COUNT",
+    "STREAMING_HASH_READ_BUFFER_BYTES",
     "StreamReceiveBuffer",
     "StreamSendTracker",
+    "close_and_unlink_part_file_sync",
+    "compute_streaming_file_size_and_sha256_sync",
     "disable_windows_udp_connection_reset",
+    "flush_and_close_file_sync",
+    "open_part_file_for_write_sync",
+    "read_file_chunk_batch_sync",
+    "verify_and_replace_part_file_sync",
+    "write_file_chunk_batch_sync",
 ]

@@ -105,6 +105,7 @@ async def run_client_coroutine(
     )
     async with LanStreamClient(
         server_discovery_port=client_configuration.server_discovery_port,
+        download_directory=client_configuration.download_directory,
     ) as client:
         async with UiBridgeServer(
             client=client,

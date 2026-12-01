@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
-from urllib.parse import urlsplit
+import re
+from urllib.parse import quote, urlsplit
 
 HTTP_HEADER_TERMINATOR_BYTES: bytes = b"\r\n\r\n"
 MAXIMUM_HTTP_HEADER_SIZE_BYTES: int = 16_384
 MAXIMUM_HTTP_BODY_SIZE_BYTES: int = 1_048_576
+MAXIMUM_FILE_UPLOAD_BODY_SIZE_BYTES: int = 536_870_912
+
+_NON_ASCII_ATTACHMENT_CHARACTER_PATTERN: re.Pattern[str] = re.compile(r'[^\x20-\x7e]|["\\]')
 
 HTTP_REASON_PHRASES: dict[int, str] = {
     200: "OK",
@@ -50,6 +54,7 @@ class HttpRequestHead:
     http_version: str
     headers: dict[str, str]
     content_length_bytes: int
+    query_string: str = ""
 
 
 @dataclass(frozen=True)
@@ -68,6 +73,11 @@ class HttpRequest:
     def path(self) -> str:
         """Return the normalized URL path from the parsed request head."""
         return self.head.path
+
+    @property
+    def query_string(self) -> str:
+        """Return the raw URL query string from the parsed request head."""
+        return self.head.query_string
 
     @property
     def headers(self) -> dict[str, str]:
@@ -133,6 +143,14 @@ def parse_http_request_head(raw_header_block_bytes: bytes) -> HttpRequestHead:
         else:
             parsed_headers[normalized_header_name] = normalized_header_value
 
+    normalized_method = method_text.upper()
+    split_target = urlsplit(raw_target)
+    maximum_allowed_body_bytes = (
+        MAXIMUM_FILE_UPLOAD_BODY_SIZE_BYTES
+        if normalized_method == "POST" and split_target.path == "/api/files/upload"
+        else MAXIMUM_HTTP_BODY_SIZE_BYTES
+    )
+
     content_length_bytes = 0
     raw_content_length = parsed_headers.get("content-length")
     if raw_content_length is not None:
@@ -142,20 +160,20 @@ def parse_http_request_head(raw_header_block_bytes: bytes) -> HttpRequestHead:
             raise HttpProtocolError("Invalid Content-Length header.") from length_error
         if content_length_bytes < 0:
             raise HttpProtocolError("Content-Length cannot be negative.")
-        if content_length_bytes > MAXIMUM_HTTP_BODY_SIZE_BYTES:
+        if content_length_bytes > maximum_allowed_body_bytes:
             raise HttpProtocolError(
                 "HTTP request body exceeds maximum allowed size.",
                 status_code=413,
             )
 
-    split_target = urlsplit(raw_target)
     return HttpRequestHead(
-        method=method_text.upper(),
+        method=normalized_method,
         raw_target=raw_target,
         path=split_target.path,
         http_version=http_version,
         headers=parsed_headers,
         content_length_bytes=content_length_bytes,
+        query_string=split_target.query,
     )
 
 
@@ -236,3 +254,29 @@ def format_sse_event_bytes(
 def format_sse_keepalive_comment_bytes() -> bytes:
     """Return an SSE comment line used to keep idle event streams alive."""
     return b": keepalive\n\n"
+
+
+def build_binary_download_response_header_bytes(
+    *,
+    file_size_bytes: int,
+    display_filename: str,
+) -> bytes:
+    """Build HTTP/1.1 200 OK headers for streaming a verified binary file download."""
+    ascii_fallback_filename = (
+        _NON_ASCII_ATTACHMENT_CHARACTER_PATTERN.sub("_", display_filename).strip()
+        or "download.bin"
+    )
+    percent_encoded_filename = quote(display_filename, safe="")
+    content_disposition_value = (
+        f'attachment; filename="{ascii_fallback_filename}"; '
+        f"filename*=UTF-8''{percent_encoded_filename}"
+    )
+    header_lines = [
+        "HTTP/1.1 200 OK",
+        "Content-Type: application/octet-stream",
+        f"Content-Length: {file_size_bytes}",
+        f"Content-Disposition: {content_disposition_value}",
+        "Cache-Control: no-store",
+        "Connection: close",
+    ]
+    return ("\r\n".join(header_lines) + "\r\n\r\n").encode("ascii")

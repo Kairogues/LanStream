@@ -13,8 +13,11 @@ import shutil
 from lanstream.protocol import (
     ChatMessageRecord,
     ChatScope,
+    FileCardRecord,
+    FileTransferMetadata,
     RegistrationStatus,
     encode_json_payload_bytes,
+    validate_file_identifier,
     validate_username,
 )
 from lanstream.security import (
@@ -25,9 +28,11 @@ from lanstream.security import (
 from lanstream.server.configuration import (
     DEFAULT_MAXIMUM_HISTORY_MESSAGES_PER_THREAD_COUNT,
 )
+from lanstream.transport import verify_and_replace_part_file_sync
 
 USERS_STORAGE_FILENAME: str = "users.json"
 HISTORY_STORAGE_FILENAME: str = "history.json"
+FILES_STORAGE_SUBDIRECTORY_NAME: str = "files"
 MAXIMUM_HISTORY_SYNC_JSON_BYTES: int = 786_432
 
 
@@ -114,6 +119,7 @@ class ServerStorage:
         )
         self._users_file_path: Path = storage_directory / USERS_STORAGE_FILENAME
         self._history_file_path: Path = storage_directory / HISTORY_STORAGE_FILENAME
+        self._files_directory: Path = storage_directory / FILES_STORAGE_SUBDIRECTORY_NAME
         self._users_by_username: dict[str, PersistedUserRecord] = {}
         self._global_room_messages: list[ChatMessageRecord] = []
         self._direct_messages_by_user_pair: dict[
@@ -121,6 +127,8 @@ class ServerStorage:
             list[ChatMessageRecord],
         ] = {}
         self._recorded_message_ids: set[str] = set()
+        self._ordered_file_cards: list[FileCardRecord] = []
+        self._file_cards_by_id: dict[str, FileCardRecord] = {}
         self._persistence_lock: asyncio.Lock = asyncio.Lock()
         self._username_locks: dict[str, asyncio.Lock] = {}
 
@@ -128,6 +136,11 @@ class ServerStorage:
     def storage_directory(self) -> Path:
         """Return the root filesystem directory for Server Storage."""
         return self._storage_directory
+
+    @property
+    def files_directory(self) -> Path:
+        """Return the `server_data/files/` directory storing committed uploaded files."""
+        return self._files_directory
 
     def get_username_lock(self, username: str) -> asyncio.Lock:
         """Return the per-username asyncio.Lock serializing login and registration."""
@@ -212,6 +225,94 @@ class ServerStorage:
             )
             return True
 
+    def create_temporary_part_file_path(
+        self,
+        file_id: str,
+        *,
+        session_id: int | None = None,
+        stream_id: int | None = None,
+    ) -> Path:
+        """Return a unique staging `.part` path inside `server_data/files/` for a validated file_id."""
+        validated_file_id = validate_file_identifier(file_id)
+        if session_id is not None and stream_id is not None:
+            return self._files_directory / f"{validated_file_id}.s{session_id}_t{stream_id}.part"
+        return self._files_directory / f"{validated_file_id}.part"
+
+    async def commit_uploaded_file(
+        self,
+        *,
+        temporary_part_file_path: Path,
+        metadata: FileTransferMetadata,
+        sender_username: str,
+    ) -> FileCardRecord | None:
+        """Verify `.part` byte length + streaming SHA-256, atomically commit, and persist FileCardRecord."""
+        validated_file_id = validate_file_identifier(metadata.file_id)
+        final_stored_file_path = self._files_directory / validated_file_id
+
+        async with self._persistence_lock:
+            if (
+                validated_file_id in self._file_cards_by_id
+                or final_stored_file_path.exists()
+            ):
+                await asyncio.to_thread(temporary_part_file_path.unlink, True)
+                return None
+
+            is_verified_and_committed = await asyncio.to_thread(
+                verify_and_replace_part_file_sync,
+                part_file_path=temporary_part_file_path,
+                destination_file_path=final_stored_file_path,
+                expected_file_size_bytes=metadata.file_size_bytes,
+                expected_sha256_hex_digest=metadata.sha256_hex_digest,
+            )
+            if not is_verified_and_committed:
+                return None
+
+            committed_file_card = FileCardRecord(
+                file_id=validated_file_id,
+                filename=metadata.filename,
+                file_size_bytes=metadata.file_size_bytes,
+                sender_username=sender_username,
+                scope=metadata.scope,
+                recipient_username=metadata.recipient_username,
+                sha256_hex_digest=metadata.sha256_hex_digest,
+                uploaded_at_iso=format_current_utc_timestamp_iso(),
+            )
+            self._ordered_file_cards.append(committed_file_card)
+            self._file_cards_by_id[validated_file_id] = committed_file_card
+            serialized_history_snapshot = self._serialize_history_snapshot()
+            await asyncio.to_thread(
+                self._write_json_file_atomically_sync,
+                self._history_file_path,
+                serialized_history_snapshot,
+            )
+            return committed_file_card
+
+    def resolve_stored_file_for_user(
+        self,
+        *,
+        file_id: str,
+        requesting_username: str,
+    ) -> tuple[FileCardRecord, Path] | None:
+        """Return `(FileCardRecord, stored_path)` when file_id exists and requesting_username may access it."""
+        try:
+            validated_file_id = validate_file_identifier(file_id)
+        except ValueError:
+            return None
+
+        file_card_record = self._file_cards_by_id.get(validated_file_id)
+        if file_card_record is None:
+            return None
+        if file_card_record.scope == ChatScope.DIRECT and requesting_username not in (
+            file_card_record.sender_username,
+            file_card_record.recipient_username,
+        ):
+            return None
+
+        stored_file_path = self._files_directory / validated_file_id
+        if not stored_file_path.is_file():
+            return None
+        return file_card_record, stored_file_path
+
     def build_history_sync_payload_for_user(self, username: str) -> dict[str, object]:
         """Build a 1-MiB-safe HISTORY_SYNC Control Plane dictionary scoped to username."""
         global_dictionaries: list[dict[str, object]] = [
@@ -231,10 +332,24 @@ class ServerStorage:
                 message_record.to_wire_dictionary() for message_record in pair_messages
             ]
 
+        visible_file_card_dictionaries: list[dict[str, object]] = [
+            file_card_record.to_wire_dictionary()
+            for file_card_record in self._ordered_file_cards
+            if (
+                file_card_record.scope == ChatScope.GLOBAL
+                or username
+                in (
+                    file_card_record.sender_username,
+                    file_card_record.recipient_username,
+                )
+            )
+            and (self._files_directory / file_card_record.file_id).is_file()
+        ]
+
         candidate_payload: dict[str, object] = {
             "global_room_messages": global_dictionaries,
             "direct_messages": direct_messages_for_user,
-            "file_cards": [],
+            "file_cards": visible_file_card_dictionaries,
         }
 
         # Guarantee HISTORY_SYNC stays safely below the 1 MiB Control Plane frame ceiling.
@@ -245,6 +360,7 @@ class ServerStorage:
             if not self._drop_single_oldest_sync_entry(
                 global_dictionaries,
                 direct_messages_for_user,
+                visible_file_card_dictionaries,
             ):
                 break
         return candidate_payload
@@ -253,8 +369,9 @@ class ServerStorage:
     def _drop_single_oldest_sync_entry(
         global_dictionaries: list[dict[str, object]],
         direct_messages_for_user: dict[str, list[dict[str, object]]],
+        file_card_dictionaries: list[dict[str, object]],
     ) -> bool:
-        """Trim one oldest message from the longest thread list to fit the wire budget."""
+        """Trim one oldest message or File Card from the longest list to fit the wire budget."""
         longest_direct_username: str | None = None
         longest_direct_length = 0
         for other_username, thread_list in direct_messages_for_user.items():
@@ -262,14 +379,25 @@ class ServerStorage:
                 longest_direct_length = len(thread_list)
                 longest_direct_username = other_username
 
-        if len(global_dictionaries) >= longest_direct_length and global_dictionaries:
+        if (
+            len(global_dictionaries) >= longest_direct_length
+            and len(global_dictionaries) >= len(file_card_dictionaries)
+            and global_dictionaries
+        ):
             del global_dictionaries[0]
             return True
-        if longest_direct_username is not None and longest_direct_length > 0:
+        if (
+            longest_direct_username is not None
+            and longest_direct_length >= len(file_card_dictionaries)
+            and longest_direct_length > 0
+        ):
             target_list = direct_messages_for_user[longest_direct_username]
             del target_list[0]
             if not target_list:
                 del direct_messages_for_user[longest_direct_username]
+            return True
+        if file_card_dictionaries:
+            del file_card_dictionaries[0]
             return True
         return False
 
@@ -291,7 +419,7 @@ class ServerStorage:
                 self._recorded_message_ids.discard(evicted_message.message_id)
 
     def _serialize_history_snapshot(self) -> dict[str, object]:
-        """Convert in-memory Global and Direct Message history into its JSON disk layout."""
+        """Convert in-memory Global and Direct Message history and File Cards into JSON disk layout."""
         serialized_direct_threads: list[dict[str, object]] = []
         for (first_username, second_username), pair_messages in sorted(
             self._direct_messages_by_user_pair.items()
@@ -313,15 +441,24 @@ class ServerStorage:
                 for message_record in self._global_room_messages
             ],
             "direct_message_threads": serialized_direct_threads,
-            "file_cards": [],
+            "file_cards": [
+                file_card_record.to_wire_dictionary()
+                for file_card_record in self._ordered_file_cards
+            ],
         }
 
     def _initialize_filesystem_and_load_state_sync(self) -> None:
-        """Synchronously reset (when configured), create directories, and load JSON stores."""
+        """Synchronously reset (when configured), create directories, purge `.part`, and load JSON stores."""
         if self._should_reset_storage and self._storage_directory.exists():
             shutil.rmtree(self._storage_directory)
 
         self._storage_directory.mkdir(parents=True, exist_ok=True)
+        self._files_directory.mkdir(parents=True, exist_ok=True)
+        for stale_part_file_path in self._files_directory.glob("*.part"):
+            try:
+                stale_part_file_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         self._load_users_file_sync()
         self._load_history_file_sync()
 
@@ -347,10 +484,12 @@ class ServerStorage:
             self._users_by_username[stored_username] = parsed_record
 
     def _load_history_file_sync(self) -> None:
-        """Load bounded Global Room and Direct Message history from history.json."""
+        """Load bounded Global Room, Direct Message, and File Card history from history.json."""
         self._global_room_messages.clear()
         self._direct_messages_by_user_pair.clear()
         self._recorded_message_ids.clear()
+        self._ordered_file_cards.clear()
+        self._file_cards_by_id.clear()
 
         if not self._history_file_path.is_file():
             self._write_json_file_atomically_sync(
@@ -409,6 +548,21 @@ class ServerStorage:
                     raise ValueError("Direct history entry must have scope='direct'.")
                 if parsed_direct.message_id not in self._recorded_message_ids:
                     self._append_bounded_record(pair_messages, parsed_direct)
+
+        raw_file_cards = decoded_root.get("file_cards", [])
+        if not isinstance(raw_file_cards, list):
+            raise ValueError("history.json 'file_cards' must be a list.")
+        for raw_file_card_entry in raw_file_cards:
+            if not isinstance(raw_file_card_entry, dict):
+                raise ValueError("Malformed File Card entry in history.json.")
+            parsed_file_card = FileCardRecord.from_wire_dictionary(raw_file_card_entry)
+            stored_file_path = self._files_directory / parsed_file_card.file_id
+            if (
+                parsed_file_card.file_id not in self._file_cards_by_id
+                and stored_file_path.is_file()
+            ):
+                self._ordered_file_cards.append(parsed_file_card)
+                self._file_cards_by_id[parsed_file_card.file_id] = parsed_file_card
 
     @staticmethod
     def _write_json_file_atomically_sync(

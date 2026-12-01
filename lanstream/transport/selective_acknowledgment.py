@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from lanstream.protocol import (
     DATA_PLANE_FLAG_END_OF_MESSAGE,
+    DATA_PLANE_FLAG_FILE_METADATA,
     MAXIMUM_DATA_PLANE_PAYLOAD_BYTES,
     DataPlanePacketError,
     DataPlanePacketHeader,
@@ -28,6 +29,27 @@ class DeliveredStreamMessage:
 
     stream_id: int
     payload_bytes: bytes
+
+
+@dataclass(frozen=True)
+class DeliveredFileStreamSegment:
+    """Ordered segment (`DATA` or `STREAM_FIN`) delivered on a File Transfer Stream (`>= 2`)."""
+
+    stream_id: int
+    sequence_number: int
+    packet_type: DataPlanePacketType
+    flags: int
+    payload_bytes: bytes
+
+    @property
+    def is_file_metadata(self) -> bool:
+        """Return True when this segment carries sequence 1 JSON FileTransferMetadata."""
+        return bool(self.flags & DATA_PLANE_FLAG_FILE_METADATA)
+
+    @property
+    def is_stream_fin(self) -> bool:
+        """Return True when this segment is the sequenced STREAM_FIN completion marker."""
+        return self.packet_type == DataPlanePacketType.STREAM_FIN
 
 
 @dataclass(frozen=True)
@@ -79,17 +101,55 @@ class StreamReceiveBuffer:
         plaintext_bytes: bytes,
     ) -> tuple[SelectiveAcknowledgmentExtension, list[DeliveredStreamMessage]]:
         """Insert a reliable DATA segment, advance contiguous state, and return SACK + ready messages."""
-        sequence_number = header.sequence_number
         delivered_messages: list[DeliveredStreamMessage] = []
+        for ordered_segment in self._accept_and_pop_contiguous_segments(
+            header=header,
+            plaintext_bytes=plaintext_bytes,
+        ):
+            if ordered_segment.packet_type == DataPlanePacketType.DATA:
+                self._append_ordered_data_segment(
+                    ordered_segment,
+                    delivered_messages,
+                )
+        return self.compute_selective_acknowledgment(), delivered_messages
 
+    def accept_ordered_file_segment(
+        self,
+        header: DataPlanePacketHeader,
+        plaintext_bytes: bytes,
+    ) -> tuple[SelectiveAcknowledgmentExtension, list[DeliveredFileStreamSegment]]:
+        """Insert a reliable file Stream segment (`DATA` or `STREAM_FIN`) and emit ordered segments."""
+        delivered_segments = [
+            DeliveredFileStreamSegment(
+                stream_id=self._stream_id,
+                sequence_number=ordered_segment.sequence_number,
+                packet_type=ordered_segment.packet_type,
+                flags=ordered_segment.flags,
+                payload_bytes=ordered_segment.plaintext_bytes,
+            )
+            for ordered_segment in self._accept_and_pop_contiguous_segments(
+                header=header,
+                plaintext_bytes=plaintext_bytes,
+            )
+        ]
+        return self.compute_selective_acknowledgment(), delivered_segments
+
+    def _accept_and_pop_contiguous_segments(
+        self,
+        *,
+        header: DataPlanePacketHeader,
+        plaintext_bytes: bytes,
+    ) -> list[BufferedInboundSegment]:
+        """Buffer an inbound sequenced packet within window bounds and drain newly contiguous segments."""
+        sequence_number = header.sequence_number
         if sequence_number <= self._cumulative_acknowledgment_number:
-            return self.compute_selective_acknowledgment(), delivered_messages
+            return []
 
         maximum_accepted_sequence = (
             self._cumulative_acknowledgment_number + MAXIMUM_REORDER_BUFFER_SEGMENTS_COUNT
         )
         if sequence_number > maximum_accepted_sequence:
-            return self.compute_selective_acknowledgment(), delivered_messages
+            return []
 
         if sequence_number not in self._out_of_order_segments_by_sequence:
             self._out_of_order_segments_by_sequence[sequence_number] = (
@@ -101,6 +161,7 @@ class StreamReceiveBuffer:
                 )
             )
 
+        contiguous_segments: list[BufferedInboundSegment] = []
         while (
             self._cumulative_acknowledgment_number + 1
             in self._out_of_order_segments_by_sequence
@@ -110,13 +171,8 @@ class StreamReceiveBuffer:
                 next_contiguous_sequence
             )
             self._cumulative_acknowledgment_number = next_contiguous_sequence
-            if ordered_segment.packet_type == DataPlanePacketType.DATA:
-                self._append_ordered_data_segment(
-                    ordered_segment,
-                    delivered_messages,
-                )
-
-        return self.compute_selective_acknowledgment(), delivered_messages
+            contiguous_segments.append(ordered_segment)
+        return contiguous_segments
 
     def _append_ordered_data_segment(
         self,
@@ -287,6 +343,45 @@ class StreamSendTracker:
                 pending_completion
             )
         return created_segments
+
+    def enqueue_single_segment(
+        self,
+        *,
+        packet_type: DataPlanePacketType,
+        payload_bytes: bytes,
+        base_flags: int = 0,
+        completion_future: asyncio.Future[None],
+    ) -> OutboundStreamSegment:
+        """Enqueue one `<= 1,200`-byte reliable segment (`DATA` or `STREAM_FIN`) on this Stream."""
+        if packet_type not in (DataPlanePacketType.DATA, DataPlanePacketType.STREAM_FIN):
+            raise DataPlanePacketError(
+                f"Only DATA and STREAM_FIN use sequenced StreamSendTracker, received {packet_type.name}."
+            )
+        if len(payload_bytes) == 0:
+            raise DataPlanePacketError("Reliable Stream segment payload cannot be empty.")
+        if len(payload_bytes) > MAXIMUM_DATA_PLANE_PAYLOAD_BYTES:
+            raise DataPlanePacketError(
+                f"Segment payload {len(payload_bytes)} exceeds "
+                f"{MAXIMUM_DATA_PLANE_PAYLOAD_BYTES}-byte MTU budget."
+            )
+
+        allocated_sequence_number = self._next_sequence_number
+        self._next_sequence_number += 1
+        outbound_segment = OutboundStreamSegment(
+            stream_id=self._stream_id,
+            sequence_number=allocated_sequence_number,
+            packet_type=packet_type,
+            base_flags=base_flags,
+            plaintext_bytes=payload_bytes,
+        )
+        self._unsent_segments_queue.append(outbound_segment)
+        self._message_completions_by_sequence[allocated_sequence_number] = (
+            PendingOutboundMessageCompletion(
+                remaining_sequence_numbers={allocated_sequence_number},
+                completion_future=completion_future,
+            )
+        )
+        return outbound_segment
 
     def pop_next_unsent_segment(self) -> OutboundStreamSegment | None:
         """Pop the next unsent segment in FIFO order to transmit onto the wire."""

@@ -1,11 +1,13 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LanStream — LAN Collaboration Workspace</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
+
 <body>
   <div id="lanstream-application" class="application-shell">
     <!-- Connection & Authentication View -->
@@ -14,7 +16,8 @@
         <header class="auth-card-header">
           <div class="brand-lockup">
             <div class="brand-mark" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round">
                 <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
                 <path d="M2 17l10 5 10-5"></path>
                 <path d="M2 12l10 5 10-5"></path>
@@ -33,25 +36,16 @@
 
         <form id="connect-form" class="auth-form" novalidate>
           <div class="form-field">
-            <label for="server-address-input" class="field-label">Server Address <span class="label-hint">(Host:Port)</span></label>
+            <label for="server-address-input" class="field-label">Server Address <span
+                class="label-hint">(Host:Port)</span></label>
             <div class="server-address-row">
-              <input
-                id="server-address-input"
-                name="server_address"
-                type="text"
-                class="text-input mono-text"
-                placeholder="127.0.0.1:9000"
-                autocomplete="off"
-                spellcheck="false"
-                required
-              >
-              <button
-                id="discover-servers-button"
-                type="button"
-                class="discover-servers-button"
-                title="Broadcast a UDP Server Discovery probe on the local network"
-              >
-                <svg class="discover-servers-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <input id="server-address-input" name="server_address" type="text" class="text-input mono-text"
+                placeholder="127.0.0.1:9000" autocomplete="off" spellcheck="false" required>
+              <button id="discover-servers-button" type="button" class="discover-servers-button"
+                title="Broadcast a UDP Server Discovery probe on the local network">
+                <svg class="discover-servers-icon" width="15" height="15" viewBox="0 0 24 24" fill="none"
+                  stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"
+                  aria-hidden="true">
                   <path d="M5 12.55a11 11 0 0 1 14.08 0"></path>
                   <path d="M1.42 9a16 16 0 0 1 21.16 0"></path>
                   <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
@@ -60,48 +54,25 @@
                 <span id="discover-servers-button-label">Scan LAN</span>
               </button>
             </div>
-            <div
-              id="discovery-status-message"
-              class="discovery-status-message"
-              role="status"
-              aria-live="polite"
-              hidden
-            ></div>
-            <ul
-              id="discovered-servers-list"
-              class="discovered-servers-list"
-              aria-label="Discovered Servers"
-              hidden
-            ></ul>
+            <div id="discovery-status-message" class="discovery-status-message" role="status" aria-live="polite" hidden>
+            </div>
+            <ul id="discovered-servers-list" class="discovered-servers-list" aria-label="Discovered Servers" hidden>
+            </ul>
           </div>
 
           <div class="form-field">
             <label for="username-input" class="field-label">Username</label>
-            <input
-              id="username-input"
-              name="username"
-              type="text"
-              class="text-input"
-              placeholder="e.g. alice"
-              maxlength="32"
-              autocomplete="username"
-              required
-            >
+            <input id="username-input" name="username" type="text" class="text-input" placeholder="e.g. alice"
+              maxlength="32" autocomplete="username" required>
           </div>
 
           <div class="form-field">
             <label for="password-input" class="field-label">Password</label>
-            <input
-              id="password-input"
-              name="password"
-              type="password"
-              class="text-input"
-              placeholder="Enter password"
-              autocomplete="current-password"
-              required
-            >
+            <input id="password-input" name="password" type="password" class="text-input" placeholder="Enter password"
+              autocomplete="current-password" required>
             <p class="field-helper">
-              New usernames register automatically on first sign-in. Credentials are protected with X25519 + AES-256-GCM.
+              New usernames register automatically on first sign-in. Credentials are protected with X25519 +
+              AES-256-GCM.
             </p>
           </div>
 
@@ -119,7 +90,8 @@
           <div class="sidebar-brand-row">
             <div class="brand-lockup brand-lockup-compact">
               <div class="brand-mark brand-mark-small" aria-hidden="true">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                  stroke-linecap="round" stroke-linejoin="round">
                   <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
                   <path d="M2 17l10 5 10-5"></path>
                   <path d="M2 12l10 5 10-5"></path>
@@ -132,7 +104,9 @@
 
           <div id="encrypted-session-badge" class="encrypted-badge-card" aria-label="Encrypted Session Status">
             <div class="encrypted-badge-title-row">
-              <svg class="encrypted-lock-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg class="encrypted-lock-icon" width="15" height="15" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"
+                aria-hidden="true">
                 <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
                 <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
               </svg>
@@ -165,11 +139,7 @@
             <h2 class="sidebar-section-title">Conversations</h2>
           </div>
           <div class="thread-list-container">
-            <button
-              id="global-room-thread-button"
-              type="button"
-              class="thread-item thread-item-active"
-            >
+            <button id="global-room-thread-button" type="button" class="thread-item thread-item-active">
               <span class="thread-hash-badge mono-text" aria-hidden="true">#</span>
               <span class="thread-item-meta">
                 <span class="thread-item-name">Global Room</span>
@@ -196,7 +166,8 @@
 
         <footer class="sidebar-footer">
           <button id="disconnect-button" type="button" class="disconnect-button">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
               <polyline points="16 17 21 12 16 7"></polyline>
               <line x1="21" y1="12" x2="9" y2="12"></line>
@@ -239,25 +210,43 @@
         </header>
 
         <section id="conversation-feed" class="conversation-feed" aria-label="Conversation Messages">
+          <div id="file-drop-overlay" class="file-drop-overlay" hidden>
+            <div class="file-drop-card">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+              <div class="file-drop-title">Drop file to start 1-to-1 UDP File Transfer</div>
+              <div class="file-drop-subtitle mono-text">1,200-byte MTU-safe chunks · SHA-256 verified</div>
+            </div>
+          </div>
           <div id="message-list" class="message-list" role="log" aria-live="polite"></div>
         </section>
 
         <footer class="workspace-composer">
           <div id="composer-error-banner" class="composer-error-banner" role="alert" hidden></div>
           <form id="message-composer-form" class="composer-form" novalidate>
+            <input id="file-upload-input" type="file" class="visually-hidden" aria-label="Select file for File Transfer">
+            <button id="attach-file-button" type="button" class="attach-file-button"
+              title="Share a file over a dedicated reliable UDP Stream">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+              <span>Share File</span>
+            </button>
             <label for="message-body-input" class="visually-hidden">Message Body</label>
-            <textarea
-              id="message-body-input"
-              name="body"
-              rows="1"
-              class="composer-textarea"
-              placeholder="Message # Global Room (Enter to send, Shift+Enter for new line)..."
-              maxlength="4000"
-              required
-            ></textarea>
+            <textarea id="message-body-input" name="body" rows="1" class="composer-textarea"
+              placeholder="Message # Global Room (Enter to send, Shift+Enter for new line)..." maxlength="4000"
+              required></textarea>
             <button id="send-message-button" type="submit" class="send-message-button">
               <span>Send</span>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <line x1="22" y1="2" x2="11" y2="13"></line>
                 <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
               </svg>
@@ -270,4 +259,5 @@
 
   <script src="/application.js" defer></script>
 </body>
+
 </html>

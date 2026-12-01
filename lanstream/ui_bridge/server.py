@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import socket
+import tempfile
 from types import TracebackType
-from typing import Protocol
+from typing import BinaryIO, Protocol
+from urllib.parse import parse_qs
 
 from lanstream.protocol import (
     DEFAULT_CONTROL_PLANE_PORT,
@@ -18,14 +21,19 @@ from lanstream.protocol import (
     ChatScope,
     ControlPlaneErrorCode,
     OnlineUserPresence,
+    sanitize_transfer_filename,
+    validate_file_identifier,
     validate_username,
 )
 from lanstream.ui_bridge.http_protocol import (
     HTTP_HEADER_TERMINATOR_BYTES,
+    MAXIMUM_HTTP_BODY_SIZE_BYTES,
     MAXIMUM_HTTP_HEADER_SIZE_BYTES,
     HttpProtocolError,
     HttpRequest,
+    HttpRequestHead,
     HttpResponse,
+    build_binary_download_response_header_bytes,
     build_json_http_response,
     build_sse_stream_response_header_bytes,
     format_sse_event_bytes,
@@ -39,7 +47,9 @@ DEFAULT_UI_BRIDGE_PORT: int = 8081
 LOCALHOST_BIND_ADDRESS: str = "127.0.0.1"
 UI_BRIDGE_SOCKET_BACKLOG_COUNT: int = 64
 UI_BRIDGE_READ_CHUNK_SIZE_BYTES: int = 16_384
+UI_BRIDGE_FILE_STREAM_CHUNK_SIZE_BYTES: int = 65_536
 UI_BRIDGE_REQUEST_READ_TIMEOUT_SECONDS: float = 10.0
+UI_BRIDGE_UPLOAD_CHUNK_READ_TIMEOUT_SECONDS: float = 30.0
 
 STATIC_ASSET_ROUTE_TABLE: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -52,11 +62,58 @@ CLIENT_ERROR_HTTP_STATUS_TABLE: dict[str, int] = {
     str(ControlPlaneErrorCode.INVALID_PASSWORD): 401,
     str(ControlPlaneErrorCode.USERNAME_ALREADY_ACTIVE): 409,
     str(ControlPlaneErrorCode.INVALID_USERNAME): 400,
+    str(ControlPlaneErrorCode.FILE_NOT_FOUND): 404,
     "NOT_CONNECTED": 409,
     "SERVER_DISCOVERY_ERROR": 503,
     "SERVER_UNREACHABLE": 503,
     "CONTROL_PLANE_ERROR": 502,
 }
+
+
+def _create_upload_staging_file_sync() -> tuple[BinaryIO, Path]:
+    """Create a unique temporary staging file on disk for streaming HTTP uploads."""
+    file_descriptor, raw_staging_path = tempfile.mkstemp(
+        prefix="lanstream_upload_",
+        suffix=".staging",
+    )
+    staging_path = Path(raw_staging_path)
+    return os.fdopen(file_descriptor, "wb"), staging_path
+
+
+def _write_staging_bytes_sync(output_handle: BinaryIO, chunk_bytes: bytes) -> None:
+    """Write one streamed HTTP body chunk into an open staging file."""
+    output_handle.write(chunk_bytes)
+
+
+def _flush_and_close_staging_sync(output_handle: BinaryIO) -> None:
+    """Flush and close an open upload staging file handle."""
+    try:
+        output_handle.flush()
+    finally:
+        output_handle.close()
+
+
+def _cleanup_staging_file_sync(
+    output_handle: BinaryIO | None,
+    staging_path: Path | None,
+) -> None:
+    """Close any open staging handle and delete the staging file on error."""
+    if output_handle is not None:
+        try:
+            output_handle.close()
+        except OSError:
+            pass
+    if staging_path is not None:
+        try:
+            staging_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+class UiBridgeFileCardProtocol(Protocol):
+    """Structural protocol for a Client File Card record."""
+
+    def to_dictionary(self) -> dict[str, object]: ...
 
 
 class UiBridgeSessionSnapshotProtocol(Protocol):
@@ -110,6 +167,9 @@ class UiBridgeClientProtocol(Protocol):
         self,
     ) -> dict[str, tuple[UiBridgeChatMessageProtocol, ...]]: ...
 
+    @property
+    def file_cards(self) -> tuple[UiBridgeFileCardProtocol, ...]: ...
+
     async def connect_and_authenticate(
         self,
         server_host: str,
@@ -125,6 +185,20 @@ class UiBridgeClientProtocol(Protocol):
         recipient_username: str,
         body: str,
     ) -> UiBridgeChatMessageProtocol: ...
+
+    async def start_file_upload(
+        self,
+        source_file_path: Path,
+        *,
+        scope: ChatScope = ChatScope.GLOBAL,
+        recipient_username: str | None = None,
+        display_filename: str | None = None,
+        should_delete_source_after_upload: bool = False,
+    ) -> UiBridgeFileCardProtocol: ...
+
+    async def start_file_download(self, file_id: str) -> UiBridgeFileCardProtocol: ...
+
+    def get_verified_download_file(self, file_id: str) -> tuple[str, Path] | None: ...
 
     async def disconnect(self) -> None: ...
 
@@ -277,6 +351,9 @@ class UiBridgeServer:
                     self._client.direct_messages_by_username.items()
                 )
             },
+            "file_cards": [
+                file_card.to_dictionary() for file_card in self._client.file_cards
+            ],
             "defaults": {
                 "server_host": self._default_server_host,
                 "server_control_plane_port": self._default_server_control_plane_port,
@@ -310,11 +387,16 @@ class UiBridgeServer:
         """Read one HTTP/1.1 request, dispatch its route or SSE stream, and close cleanly."""
         event_loop = asyncio.get_running_loop()
         try:
-            http_request = await self._read_http_request(event_loop, client_http_socket)
-            if http_request is None:
+            parsed_head_and_prefix = await self._read_http_request_head_and_initial_body(
+                event_loop,
+                client_http_socket,
+            )
+            if parsed_head_and_prefix is None:
                 return
-            if http_request.path == "/api/events":
-                if http_request.method != "GET":
+            request_head, initial_body_bytes = parsed_head_and_prefix
+
+            if request_head.path == "/api/events":
+                if request_head.method != "GET":
                     method_error_response = self._build_method_not_allowed_response(
                         allowed_method="GET",
                         route_path="/api/events",
@@ -327,6 +409,53 @@ class UiBridgeServer:
                 await self._stream_sse_events(event_loop, client_http_socket)
                 return
 
+            if request_head.path == "/api/files/upload":
+                if request_head.method != "POST":
+                    method_error_response = self._build_method_not_allowed_response(
+                        allowed_method="POST",
+                        route_path="/api/files/upload",
+                    )
+                    await event_loop.sock_sendall(
+                        client_http_socket,
+                        serialize_http_response(method_error_response),
+                    )
+                    return
+                upload_response = await self._handle_streaming_file_upload_request(
+                    event_loop=event_loop,
+                    client_http_socket=client_http_socket,
+                    request_head=request_head,
+                    initial_body_bytes=initial_body_bytes,
+                )
+                await event_loop.sock_sendall(
+                    client_http_socket,
+                    serialize_http_response(upload_response),
+                )
+                return
+
+            if request_head.path.startswith("/api/downloads/"):
+                if request_head.method != "GET":
+                    method_error_response = self._build_method_not_allowed_response(
+                        allowed_method="GET",
+                        route_path=request_head.path,
+                    )
+                    await event_loop.sock_sendall(
+                        client_http_socket,
+                        serialize_http_response(method_error_response),
+                    )
+                    return
+                await self._stream_verified_browser_download(
+                    event_loop=event_loop,
+                    client_http_socket=client_http_socket,
+                    route_path=request_head.path,
+                )
+                return
+
+            http_request = await self._read_remaining_http_request_body(
+                event_loop=event_loop,
+                client_http_socket=client_http_socket,
+                request_head=request_head,
+                initial_body_bytes=initial_body_bytes,
+            )
             http_response = await self._dispatch_http_request(http_request)
             await event_loop.sock_sendall(
                 client_http_socket,
@@ -360,12 +489,12 @@ class UiBridgeServer:
             self._open_client_sockets.discard(client_http_socket)
             self._close_socket_quietly(client_http_socket)
 
-    async def _read_http_request(
+    async def _read_http_request_head_and_initial_body(
         self,
         event_loop: asyncio.AbstractEventLoop,
         client_http_socket: socket.socket,
-    ) -> HttpRequest | None:
-        """Read HTTP/1.1 headers and Content-Length body from client_http_socket."""
+    ) -> tuple[HttpRequestHead, bytes] | None:
+        """Read HTTP/1.1 headers from client_http_socket without buffering large bodies in RAM."""
         receive_buffer = bytearray()
 
         while True:
@@ -388,8 +517,23 @@ class UiBridgeServer:
         raw_header_block_bytes = bytes(receive_buffer[:header_terminator_index])
         body_start_index = header_terminator_index + len(HTTP_HEADER_TERMINATOR_BYTES)
         request_head = parse_http_request_head(raw_header_block_bytes)
+        initial_body_bytes = bytes(
+            receive_buffer[
+                body_start_index : body_start_index + request_head.content_length_bytes
+            ]
+        )
+        return request_head, initial_body_bytes
 
-        body_buffer = bytearray(receive_buffer[body_start_index:])
+    async def _read_remaining_http_request_body(
+        self,
+        *,
+        event_loop: asyncio.AbstractEventLoop,
+        client_http_socket: socket.socket,
+        request_head: HttpRequestHead,
+        initial_body_bytes: bytes,
+    ) -> HttpRequest:
+        """Read the remaining `<= 1 MiB` JSON/control HTTP body into an HttpRequest."""
+        body_buffer = bytearray(initial_body_bytes)
         while len(body_buffer) < request_head.content_length_bytes:
             remaining_bytes_count = request_head.content_length_bytes - len(body_buffer)
             read_size_bytes = min(UI_BRIDGE_READ_CHUNK_SIZE_BYTES, remaining_bytes_count)
@@ -405,6 +549,29 @@ class UiBridgeServer:
             head=request_head,
             body_bytes=bytes(body_buffer[: request_head.content_length_bytes]),
         )
+
+    async def _discard_small_request_body_quietly(
+        self,
+        *,
+        event_loop: asyncio.AbstractEventLoop,
+        client_http_socket: socket.socket,
+        remaining_bytes_count: int,
+    ) -> None:
+        """Drain small rejected upload bodies so closing the socket never triggers TCP RST."""
+        if remaining_bytes_count <= 0 or remaining_bytes_count > MAXIMUM_HTTP_BODY_SIZE_BYTES:
+            return
+        remaining_drain_bytes = remaining_bytes_count
+        while remaining_drain_bytes > 0:
+            chunk_bytes = await asyncio.wait_for(
+                event_loop.sock_recv(
+                    client_http_socket,
+                    min(UI_BRIDGE_FILE_STREAM_CHUNK_SIZE_BYTES, remaining_drain_bytes),
+                ),
+                timeout=UI_BRIDGE_REQUEST_READ_TIMEOUT_SECONDS,
+            )
+            if not chunk_bytes:
+                break
+            remaining_drain_bytes -= len(chunk_bytes)
 
     async def _dispatch_http_request(self, http_request: HttpRequest) -> HttpResponse:
         """Route a parsed HTTP/1.1 request to static Web UI assets or JSON action endpoints."""
@@ -448,6 +615,14 @@ class UiBridgeServer:
                     route_path="/api/discover",
                 )
             return await self._handle_discover_servers_request()
+
+        if http_request.path == "/api/files/download":
+            if http_request.method != "POST":
+                return self._build_method_not_allowed_response(
+                    allowed_method="POST",
+                    route_path="/api/files/download",
+                )
+            return await self._handle_request_file_download(http_request)
 
         return build_json_http_response(
             404,
@@ -568,6 +743,7 @@ class UiBridgeServer:
                 "online_users": [],
                 "global_room_messages": [],
                 "direct_messages": {},
+                "file_cards": [],
             },
         )
 
@@ -715,6 +891,267 @@ class UiBridgeServer:
                 "discovered_count": len(serialized_servers),
             },
         )
+
+    async def _handle_streaming_file_upload_request(
+        self,
+        *,
+        event_loop: asyncio.AbstractEventLoop,
+        client_http_socket: socket.socket,
+        request_head: HttpRequestHead,
+        initial_body_bytes: bytes,
+    ) -> HttpResponse:
+        """Stream an HTTP upload body to a staging file in 64 KiB chunks and start UDP upload."""
+        remaining_body_bytes = request_head.content_length_bytes - len(initial_body_bytes)
+        if not self._client.is_connected:
+            await self._discard_small_request_body_quietly(
+                event_loop=event_loop,
+                client_http_socket=client_http_socket,
+                remaining_bytes_count=remaining_body_bytes,
+            )
+            return build_json_http_response(
+                409,
+                {
+                    "ok": False,
+                    "error_code": "NOT_CONNECTED",
+                    "message": "Connect to a LanStream Server before uploading files.",
+                },
+            )
+
+        query_parameters = parse_qs(request_head.query_string, keep_blank_values=True)
+        raw_filename_list = query_parameters.get("filename", [])
+        raw_scope_list = query_parameters.get("scope", ["global"])
+        raw_recipient_list = query_parameters.get("recipient_username", [])
+
+        if not raw_filename_list or not raw_filename_list[0].strip():
+            await self._discard_small_request_body_quietly(
+                event_loop=event_loop,
+                client_http_socket=client_http_socket,
+                remaining_bytes_count=remaining_body_bytes,
+            )
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "INVALID_FILENAME",
+                    "message": "Select a file with a valid filename to upload.",
+                },
+            )
+
+        try:
+            sanitized_filename = sanitize_transfer_filename(raw_filename_list[0])
+            parsed_scope = ChatScope(raw_scope_list[0])
+            validated_recipient: str | None = None
+            if parsed_scope == ChatScope.DIRECT:
+                if not raw_recipient_list or not raw_recipient_list[0].strip():
+                    raise ValueError("Select a recipient User for Direct Message file uploads.")
+                validated_recipient = validate_username(raw_recipient_list[0].strip())
+        except ValueError as parameter_error:
+            await self._discard_small_request_body_quietly(
+                event_loop=event_loop,
+                client_http_socket=client_http_socket,
+                remaining_bytes_count=remaining_body_bytes,
+            )
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "INVALID_UPLOAD_PARAMETERS",
+                    "message": str(parameter_error),
+                },
+            )
+
+        staging_handle: BinaryIO | None = None
+        staging_path: Path | None = None
+        has_handed_off_staging_file = False
+        try:
+            staging_handle, staging_path = await asyncio.to_thread(
+                _create_upload_staging_file_sync
+            )
+            if initial_body_bytes:
+                await asyncio.to_thread(
+                    _write_staging_bytes_sync,
+                    staging_handle,
+                    initial_body_bytes,
+                )
+
+            remaining_upload_bytes = remaining_body_bytes
+            while remaining_upload_bytes > 0:
+                read_size_bytes = min(
+                    UI_BRIDGE_FILE_STREAM_CHUNK_SIZE_BYTES,
+                    remaining_upload_bytes,
+                )
+                received_chunk = await asyncio.wait_for(
+                    event_loop.sock_recv(client_http_socket, read_size_bytes),
+                    timeout=UI_BRIDGE_UPLOAD_CHUNK_READ_TIMEOUT_SECONDS,
+                )
+                if not received_chunk:
+                    raise HttpProtocolError(
+                        "Unexpected EOF while streaming file upload body."
+                    )
+                await asyncio.to_thread(
+                    _write_staging_bytes_sync,
+                    staging_handle,
+                    received_chunk,
+                )
+                remaining_upload_bytes -= len(received_chunk)
+
+            await asyncio.to_thread(_flush_and_close_staging_sync, staging_handle)
+            staging_handle = None
+
+            started_file_card = await self._client.start_file_upload(
+                staging_path,
+                scope=parsed_scope,
+                recipient_username=validated_recipient,
+                display_filename=sanitized_filename,
+                should_delete_source_after_upload=True,
+            )
+            has_handed_off_staging_file = True
+        except ValueError as validation_error:
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "INVALID_UPLOAD_PARAMETERS",
+                    "message": str(validation_error),
+                },
+            )
+        except Exception as upload_error:
+            mapped_response = self._map_client_exception_to_http_response(upload_error)
+            if mapped_response is not None:
+                return mapped_response
+            raise
+        finally:
+            if not has_handed_off_staging_file:
+                await asyncio.to_thread(
+                    _cleanup_staging_file_sync,
+                    staging_handle,
+                    staging_path,
+                )
+
+        return build_json_http_response(
+            200,
+            {
+                "ok": True,
+                "file_card": started_file_card.to_dictionary(),
+            },
+        )
+
+    async def _handle_request_file_download(
+        self,
+        http_request: HttpRequest,
+    ) -> HttpResponse:
+        """Trigger an on-demand 1-to-1 Server -> Client UDP download for `file_id`."""
+        request_payload = self._decode_json_request_object(http_request.body_bytes)
+        if request_payload is None:
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "INVALID_REQUEST",
+                    "message": "Request body must be a valid UTF-8 JSON object.",
+                },
+            )
+
+        if not self._client.is_connected:
+            return build_json_http_response(
+                409,
+                {
+                    "ok": False,
+                    "error_code": "NOT_CONNECTED",
+                    "message": "Connect to a LanStream Server before downloading files.",
+                },
+            )
+
+        try:
+            validated_file_id = validate_file_identifier(request_payload.get("file_id"))
+        except ValueError:
+            return build_json_http_response(
+                400,
+                {
+                    "ok": False,
+                    "error_code": "INVALID_FILE_ID",
+                    "message": "Provide a valid file_id to download.",
+                },
+            )
+
+        try:
+            ready_file_card = await self._client.start_file_download(validated_file_id)
+        except Exception as download_error:
+            mapped_response = self._map_client_exception_to_http_response(download_error)
+            if mapped_response is not None:
+                return mapped_response
+            raise
+
+        return build_json_http_response(
+            200,
+            {
+                "ok": True,
+                "file_card": ready_file_card.to_dictionary(),
+            },
+        )
+
+    async def _stream_verified_browser_download(
+        self,
+        *,
+        event_loop: asyncio.AbstractEventLoop,
+        client_http_socket: socket.socket,
+        route_path: str,
+    ) -> None:
+        """Stream a SHA-256-verified local file to the browser in 64 KiB chunks."""
+        candidate_file_id = route_path.removeprefix("/api/downloads/")
+        if not candidate_file_id or "/" in candidate_file_id:
+            not_found_response = build_json_http_response(
+                404,
+                {
+                    "ok": False,
+                    "error_code": "FILE_NOT_FOUND",
+                    "message": "Verified local download not found.",
+                },
+            )
+            await event_loop.sock_sendall(
+                client_http_socket,
+                serialize_http_response(not_found_response),
+            )
+            return
+
+        verified_entry = self._client.get_verified_download_file(candidate_file_id)
+        if verified_entry is None:
+            not_found_response = build_json_http_response(
+                404,
+                {
+                    "ok": False,
+                    "error_code": "FILE_NOT_FOUND",
+                    "message": "Verified local download not found.",
+                },
+            )
+            await event_loop.sock_sendall(
+                client_http_socket,
+                serialize_http_response(not_found_response),
+            )
+            return
+
+        display_filename, verified_file_path = verified_entry
+        file_size_bytes = await asyncio.to_thread(
+            lambda: verified_file_path.stat().st_size
+        )
+        header_bytes = build_binary_download_response_header_bytes(
+            file_size_bytes=file_size_bytes,
+            display_filename=display_filename,
+        )
+        await event_loop.sock_sendall(client_http_socket, header_bytes)
+
+        input_handle = await asyncio.to_thread(verified_file_path.open, "rb")
+        try:
+            while True:
+                chunk_bytes = await asyncio.to_thread(
+                    input_handle.read,
+                    UI_BRIDGE_FILE_STREAM_CHUNK_SIZE_BYTES,
+                )
+                if not chunk_bytes:
+                    break
+                await event_loop.sock_sendall(client_http_socket, chunk_bytes)
+        finally:
+            await asyncio.to_thread(input_handle.close)
 
     @staticmethod
     def _map_client_exception_to_http_response(

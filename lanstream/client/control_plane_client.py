@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 import socket
 from types import TracebackType
 import uuid
@@ -12,6 +13,11 @@ import uuid
 from lanstream.client.chat_history_store import (
     ClientChatHistoryStore,
     ClientChatMessage,
+    ClientFileCard,
+)
+from lanstream.client.file_transfer_manager import (
+    ClientFileTransferManager,
+    CompletedFileDownload,
 )
 from lanstream.client.server_discovery import (
     DEFAULT_SERVER_DISCOVERY_TIMEOUT_SECONDS,
@@ -33,11 +39,14 @@ from lanstream.protocol import (
     ControlPlaneMessageType,
     DataPlanePacketError,
     DisconnectReason,
+    DownloadReadyRecord,
+    FileCardRecord,
     MessageDeliveryState,
     OnlineUserPresence,
     ProtocolFrameError,
     RawControlPlaneFrame,
     RegistrationStatus,
+    StreamResetRecord,
     decode_control_plane_frame_payload,
     encode_encrypted_control_plane_frame,
     encode_plaintext_control_plane_frame,
@@ -53,6 +62,7 @@ from lanstream.security import (
 )
 from lanstream.transport import (
     DataPlaneSessionLink,
+    DeliveredFileStreamSegment,
     DeliveredStreamMessage,
     disable_windows_udp_connection_reset,
 )
@@ -61,6 +71,8 @@ CLIENT_SOCKET_READ_CHUNK_SIZE_BYTES: int = 16_384
 CLIENT_UDP_RECEIVE_BUFFER_BYTES: int = 65_535
 DEFAULT_CONNECT_TIMEOUT_SECONDS: float = 5.0
 DEFAULT_MESSAGE_DELIVERY_TIMEOUT_SECONDS: float = 5.0
+DEFAULT_FILE_TRANSFER_TIMEOUT_SECONDS: float = 30.0
+DEFAULT_CLIENT_DOWNLOAD_DIRECTORY: Path = Path("downloads")
 
 
 def _format_utc_timestamp_iso() -> str:
@@ -152,6 +164,7 @@ class LanStreamClient:
         server_discovery_port: int = DEFAULT_SERVER_DISCOVERY_PORT,
         server_discovery_broadcast_address: str = DEFAULT_SERVER_DISCOVERY_BROADCAST_ADDRESS,
         server_discovery_timeout_seconds: float = DEFAULT_SERVER_DISCOVERY_TIMEOUT_SECONDS,
+        download_directory: Path = DEFAULT_CLIENT_DOWNLOAD_DIRECTORY,
     ) -> None:
         """Initialize a Client with optional raw TCP/UDP socket dependency injection."""
         self._injected_control_plane_socket: socket.socket | None = control_plane_socket
@@ -162,6 +175,7 @@ class LanStreamClient:
         self._server_discovery_port: int = server_discovery_port
         self._server_discovery_broadcast_address: str = server_discovery_broadcast_address
         self._server_discovery_timeout_seconds: float = server_discovery_timeout_seconds
+        self._download_directory: Path = download_directory
 
         self._control_plane_socket: socket.socket | None = None
         self._data_plane_udp_socket: socket.socket | None = None
@@ -170,7 +184,15 @@ class LanStreamClient:
         self._session_snapshot: ClientSessionSnapshot | None = None
         self._online_users: tuple[OnlineUserPresence, ...] = ()
         self._chat_history_store: ClientChatHistoryStore = ClientChatHistoryStore()
+        self._file_transfer_manager: ClientFileTransferManager = (
+            ClientFileTransferManager(
+                history_store=self._chat_history_store,
+                publish_event=self._publish_client_event,
+                download_directory=download_directory,
+            )
+        )
         self._outbound_delivery_futures: dict[str, asyncio.Future[None]] = {}
+        self._download_request_lock: asyncio.Lock = asyncio.Lock()
 
         self._frame_buffer: ControlPlaneFrameBuffer = ControlPlaneFrameBuffer()
         self._send_lock: asyncio.Lock = asyncio.Lock()
@@ -178,6 +200,7 @@ class LanStreamClient:
         self._udp_receive_loop_task: asyncio.Task[None] | None = None
         self._presence_queues: set[asyncio.Queue[tuple[OnlineUserPresence, ...]]] = set()
         self._incoming_message_queues: set[asyncio.Queue[ClientChatMessage]] = set()
+        self._file_card_queues: set[asyncio.Queue[ClientFileCard]] = set()
         self._event_queues: set[asyncio.Queue[ClientSessionEvent]] = set()
         self._is_connected: bool = False
 
@@ -205,6 +228,26 @@ class LanStreamClient:
     def direct_messages_by_username(self) -> dict[str, tuple[ClientChatMessage, ...]]:
         """Return an ordered snapshot of Direct Message threads keyed by other username."""
         return self._chat_history_store.direct_messages_by_username
+
+    @property
+    def file_cards(self) -> tuple[ClientFileCard, ...]:
+        """Return an ordered snapshot of File Cards visible in this Session."""
+        return self._chat_history_store.file_cards
+
+    @property
+    def download_directory(self) -> Path:
+        """Return the local directory storing SHA-256-verified downloaded files."""
+        return self._download_directory
+
+    def get_verified_download_file(self, file_id: str) -> tuple[str, Path] | None:
+        """Return `(filename, verified_file_path)` when file_id has been downloaded and verified."""
+        return self._file_transfer_manager.get_verified_download_file(file_id)
+
+    def subscribe_file_cards(self) -> asyncio.Queue[ClientFileCard]:
+        """Create and register an asyncio.Queue receiving live FILE_CARD_NOTIFY cards."""
+        subscriber_queue: asyncio.Queue[ClientFileCard] = asyncio.Queue()
+        self._file_card_queues.add(subscriber_queue)
+        return subscriber_queue
 
     def subscribe_presence_updates(self) -> asyncio.Queue[tuple[OnlineUserPresence, ...]]:
         """Create and register an asyncio.Queue receiving live PRESENCE_UPDATE snapshots."""
@@ -254,6 +297,7 @@ class LanStreamClient:
             "online_users": [],
             "global_room_messages": [],
             "direct_messages": {},
+            "file_cards": [],
         }
 
     async def __aenter__(self) -> LanStreamClient:
@@ -310,6 +354,7 @@ class LanStreamClient:
         self._frame_buffer = ControlPlaneFrameBuffer()
         self._online_users = ()
         self._clear_conversation_history()
+        self._file_transfer_manager.reset_for_new_session()
 
         control_plane_socket = self._prepare_control_plane_socket()
         self._control_plane_socket = control_plane_socket
@@ -425,6 +470,8 @@ class LanStreamClient:
                     server_data_plane_udp_port,
                 ),
                 on_message_delivered=self._handle_delivered_data_plane_message,
+                on_file_stream_segment=self._handle_delivered_file_stream_segment,
+                on_stream_reset=self._handle_inbound_stream_reset,
             )
             await data_plane_link.start()
             self._data_plane_link = data_plane_link
@@ -498,6 +545,155 @@ class LanStreamClient:
             dispatched_message=dispatched_message,
             timeout_seconds=timeout_seconds,
         )
+
+    async def start_file_upload(
+        self,
+        source_file_path: Path,
+        *,
+        scope: ChatScope = ChatScope.GLOBAL,
+        recipient_username: str | None = None,
+        display_filename: str | None = None,
+        should_delete_source_after_upload: bool = False,
+    ) -> ClientFileCard:
+        """Start streaming a file 1-to-1 on a dedicated even UDP Stream (`>= 2`) without RAM buffering."""
+        initial_card, _ = await self._initiate_file_upload(
+            source_file_path=source_file_path,
+            scope=scope,
+            recipient_username=recipient_username,
+            display_filename=display_filename,
+            should_delete_source_after_upload=should_delete_source_after_upload,
+        )
+        return initial_card
+
+    async def upload_file(
+        self,
+        source_file_path: Path,
+        *,
+        scope: ChatScope = ChatScope.GLOBAL,
+        recipient_username: str | None = None,
+        display_filename: str | None = None,
+        timeout_seconds: float = DEFAULT_FILE_TRANSFER_TIMEOUT_SECONDS,
+    ) -> ClientFileCard:
+        """Stream source_file_path to the Server and await the committed FILE_CARD_NOTIFY record."""
+        _, completion_future = await self._initiate_file_upload(
+            source_file_path=source_file_path,
+            scope=scope,
+            recipient_username=recipient_username,
+            display_filename=display_filename,
+            should_delete_source_after_upload=False,
+        )
+        return await asyncio.wait_for(
+            asyncio.shield(completion_future),
+            timeout=timeout_seconds,
+        )
+
+    async def _initiate_file_upload(
+        self,
+        *,
+        source_file_path: Path,
+        scope: ChatScope,
+        recipient_username: str | None,
+        display_filename: str | None,
+        should_delete_source_after_upload: bool,
+    ) -> tuple[ClientFileCard, asyncio.Future[ClientFileCard]]:
+        """Validate Session state and delegate streaming upload startup to ClientFileTransferManager."""
+        if (
+            not self._is_connected
+            or self._session_snapshot is None
+            or self._data_plane_link is None
+        ):
+            raise ClientControlPlaneError(
+                "Connect to a LanStream Server before uploading files.",
+                error_code="NOT_CONNECTED",
+            )
+        return await self._file_transfer_manager.start_file_upload(
+            source_file_path=source_file_path,
+            sender_username=self._session_snapshot.username,
+            data_plane_link=self._data_plane_link,
+            scope=scope,
+            recipient_username=recipient_username,
+            display_filename=display_filename,
+            should_delete_source_after_upload=should_delete_source_after_upload,
+        )
+
+    async def start_file_download(
+        self,
+        file_id: str,
+        *,
+        ready_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+    ) -> ClientFileCard:
+        """Send `REQUEST_FILE_DOWNLOAD`, await `DOWNLOAD_READY`, and stream UDP chunks to disk."""
+        ready_card, _ = await self._initiate_file_download(
+            file_id=file_id,
+            ready_timeout_seconds=ready_timeout_seconds,
+        )
+        return ready_card
+
+    async def download_file(
+        self,
+        file_id: str,
+        *,
+        timeout_seconds: float = DEFAULT_FILE_TRANSFER_TIMEOUT_SECONDS,
+    ) -> CompletedFileDownload:
+        """Download file_id on demand, verify SHA-256 on `.part`, and return CompletedFileDownload."""
+        _, completion_future = await self._initiate_file_download(
+            file_id=file_id,
+            ready_timeout_seconds=min(timeout_seconds, DEFAULT_CONNECT_TIMEOUT_SECONDS),
+        )
+        return await asyncio.wait_for(
+            asyncio.shield(completion_future),
+            timeout=timeout_seconds,
+        )
+
+    async def _initiate_file_download(
+        self,
+        *,
+        file_id: str,
+        ready_timeout_seconds: float,
+    ) -> tuple[ClientFileCard, asyncio.Future[CompletedFileDownload]]:
+        """Send `REQUEST_FILE_DOWNLOAD` under lock and await `DOWNLOAD_READY` or `FILE_NOT_FOUND`."""
+        if (
+            not self._is_connected
+            or self._control_plane_socket is None
+            or self._session_cipher is None
+        ):
+            raise ClientControlPlaneError(
+                "Connect to a LanStream Server before downloading files.",
+                error_code="NOT_CONNECTED",
+            )
+
+        event_loop = asyncio.get_running_loop()
+        async with self._download_request_lock:
+            if (
+                not self._is_connected
+                or self._control_plane_socket is None
+                or self._session_cipher is None
+            ):
+                raise ClientControlPlaneError(
+                    "Connect to a LanStream Server before downloading files.",
+                    error_code="NOT_CONNECTED",
+                )
+            validated_file_id, ready_future, completion_future = (
+                self._file_transfer_manager.prepare_download_request(file_id)
+            )
+            request_frame_bytes = encode_encrypted_control_plane_frame(
+                message_type=ControlPlaneMessageType.REQUEST_FILE_DOWNLOAD,
+                payload_dictionary={"file_id": validated_file_id},
+                session_cipher=self._session_cipher,
+            )
+            async with self._send_lock:
+                await asyncio.wait_for(
+                    event_loop.sock_sendall(
+                        self._control_plane_socket,
+                        request_frame_bytes,
+                    ),
+                    timeout=ready_timeout_seconds,
+                )
+            ready_card = await asyncio.wait_for(
+                asyncio.shield(ready_future),
+                timeout=ready_timeout_seconds,
+            )
+            return ready_card, completion_future
 
     async def disconnect(self) -> None:
         """Gracefully send DISCONNECT and close the Client's TCP and UDP sockets."""
@@ -702,6 +898,29 @@ class LanStreamClient:
         self._publish_client_event(
             "chat_message",
             {"message": incoming_client_message.to_dictionary()},
+        )
+
+    def _handle_delivered_file_stream_segment(
+        self,
+        delivered_segment: DeliveredFileStreamSegment,
+    ) -> None:
+        """Route ordered Server -> Client download segments (`odd stream_id >= 3`) to the manager."""
+        if self._data_plane_link is None:
+            return
+        self._file_transfer_manager.handle_inbound_file_segment(
+            delivered_segment,
+            self._data_plane_link,
+        )
+
+    def _handle_inbound_stream_reset(
+        self,
+        stream_id: int,
+        reset_record: StreamResetRecord,
+    ) -> None:
+        """Handle a Server-originated STREAM_RESET packet aborting an active File Transfer."""
+        self._file_transfer_manager.handle_inbound_stream_reset(
+            stream_id,
+            reset_record,
         )
 
     def _clear_conversation_history(self) -> None:
@@ -951,10 +1170,48 @@ class LanStreamClient:
                         local_username=local_username,
                     )
                     self._publish_client_event("history_sync", synced_payload)
+                elif raw_frame.header.message_type == ControlPlaneMessageType.FILE_CARD_NOTIFY:
+                    parsed_file_card = FileCardRecord.from_wire_dictionary(
+                        payload_dictionary
+                    )
+                    merged_file_card = self._file_transfer_manager.notify_file_card_received(
+                        parsed_file_card
+                    )
+                    for subscriber_queue in list(self._file_card_queues):
+                        subscriber_queue.put_nowait(merged_file_card)
+                elif raw_frame.header.message_type == ControlPlaneMessageType.DOWNLOAD_READY:
+                    download_ready_record = DownloadReadyRecord.from_wire_dictionary(
+                        payload_dictionary
+                    )
+                    self._file_transfer_manager.notify_download_ready(
+                        download_ready_record
+                    )
                 elif raw_frame.header.message_type == ControlPlaneMessageType.DISCONNECT:
                     disconnect_reason = str(validate_disconnect_payload(payload_dictionary))
                     break
                 elif raw_frame.header.message_type == ControlPlaneMessageType.ERROR:
+                    error_code_text = str(
+                        payload_dictionary.get(
+                            "error_code",
+                            ControlPlaneErrorCode.PROTOCOL_ERROR,
+                        )
+                    )
+                    error_message_text = str(
+                        payload_dictionary.get(
+                            "message",
+                            STANDARD_CONTROL_PLANE_ERROR_MESSAGES[
+                                ControlPlaneErrorCode.PROTOCOL_ERROR
+                            ],
+                        )
+                    )
+                    if error_code_text == str(ControlPlaneErrorCode.FILE_NOT_FOUND):
+                        self._file_transfer_manager.fail_awaiting_download_request(
+                            ClientControlPlaneError(
+                                error_message_text,
+                                error_code=error_code_text,
+                            )
+                        )
+                        continue
                     break
                 else:
                     raise ProtocolFrameError(
@@ -985,7 +1242,8 @@ class LanStreamClient:
                 )
 
     async def _stop_data_plane_runtime(self) -> None:
-        """Cancel the UDP receive loop and stop the active DataPlaneSessionLink."""
+        """Cancel active File Transfers, UDP receive loop, and DataPlaneSessionLink."""
+        await self._file_transfer_manager.stop_all_transfers()
         if self._udp_receive_loop_task is not None:
             self._udp_receive_loop_task.cancel()
             await asyncio.gather(self._udp_receive_loop_task, return_exceptions=True)

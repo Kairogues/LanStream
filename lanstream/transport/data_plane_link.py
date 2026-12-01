@@ -10,11 +10,13 @@ import socket
 
 from lanstream.protocol import (
     DATA_PLANE_FLAG_RETRANSMISSION,
+    FIRST_CLIENT_FILE_TRANSFER_STREAM_ID,
     AuthenticatedDataPlanePacket,
     DataPlanePacketError,
     DataPlanePacketType,
     RawDataPlaneDatagram,
     SelectiveAcknowledgmentExtension,
+    StreamResetRecord,
     decrypt_data_plane_datagram,
     encode_encrypted_data_plane_packet,
     parse_raw_data_plane_datagram,
@@ -31,6 +33,7 @@ from lanstream.transport.round_trip_time_estimator import (
     AdaptiveRoundTripTimeEstimator,
 )
 from lanstream.transport.selective_acknowledgment import (
+    DeliveredFileStreamSegment,
     DeliveredStreamMessage,
     OutboundStreamSegment,
     StreamReceiveBuffer,
@@ -74,6 +77,8 @@ class DataPlaneTelemetrySnapshot:
 
 
 MessageDeliveredCallback = Callable[[DeliveredStreamMessage], None]
+FileStreamSegmentCallback = Callable[[DeliveredFileStreamSegment], None]
+StreamResetCallback = Callable[[int, StreamResetRecord], None]
 
 
 class DataPlaneSessionLink:
@@ -87,6 +92,8 @@ class DataPlaneSessionLink:
         udp_socket: socket.socket,
         remote_udp_address: tuple[str, int],
         on_message_delivered: MessageDeliveredCallback | None = None,
+        on_file_stream_segment: FileStreamSegmentCallback | None = None,
+        on_stream_reset: StreamResetCallback | None = None,
         initial_retransmission_timeout_seconds: float = INITIAL_RETRANSMISSION_TIMEOUT_SECONDS,
         retransmission_check_interval_seconds: float = DEFAULT_RETRANSMISSION_CHECK_INTERVAL_SECONDS,
         initial_congestion_window_packets: float = INITIAL_CONGESTION_WINDOW_PACKETS,
@@ -99,6 +106,10 @@ class DataPlaneSessionLink:
         self._udp_socket: socket.socket = udp_socket
         self._remote_udp_address: tuple[str, int] = remote_udp_address
         self._on_message_delivered: MessageDeliveredCallback | None = on_message_delivered
+        self._on_file_stream_segment: FileStreamSegmentCallback | None = (
+            on_file_stream_segment
+        )
+        self._on_stream_reset: StreamResetCallback | None = on_stream_reset
         self._retransmission_check_interval_seconds: float = (
             retransmission_check_interval_seconds
         )
@@ -115,6 +126,7 @@ class DataPlaneSessionLink:
         )
         self._send_trackers_by_stream: dict[int, StreamSendTracker] = {}
         self._receive_buffers_by_stream: dict[int, StreamReceiveBuffer] = {}
+        self._reset_stream_ids: set[int] = set()
         self._round_robin_stream_schedule: deque[int] = deque()
         self._scheduled_stream_ids: set[int] = set()
 
@@ -206,6 +218,11 @@ class DataPlaneSessionLink:
                 DataPlaneLinkClosedError("Data Plane link is not running.")
             )
             return completion_future
+        if stream_id in self._reset_stream_ids:
+            completion_future.set_exception(
+                DataPlaneLinkClosedError(f"Stream {stream_id} has been reset.")
+            )
+            return completion_future
 
         stream_tracker = self._get_or_create_send_tracker(stream_id)
         stream_tracker.enqueue_message_segments(payload_bytes, completion_future)
@@ -225,6 +242,65 @@ class DataPlaneSessionLink:
             payload_bytes=payload_bytes,
         )
         await completion_future
+
+    def enqueue_stream_segment(
+        self,
+        *,
+        stream_id: int,
+        packet_type: DataPlanePacketType,
+        payload_bytes: bytes,
+        base_flags: int = 0,
+    ) -> asyncio.Future[None]:
+        """Enqueue one sequenced segment (`DATA` or `STREAM_FIN`) on a File Transfer Stream (`>= 2`)."""
+        if stream_id < FIRST_CLIENT_FILE_TRANSFER_STREAM_ID:
+            raise DataPlanePacketError(
+                f"enqueue_stream_segment requires stream_id >= {FIRST_CLIENT_FILE_TRANSFER_STREAM_ID}."
+            )
+        event_loop = asyncio.get_running_loop()
+        completion_future: asyncio.Future[None] = event_loop.create_future()
+        if not self._is_running:
+            completion_future.set_exception(
+                DataPlaneLinkClosedError("Data Plane link is not running.")
+            )
+            return completion_future
+        if stream_id in self._reset_stream_ids:
+            completion_future.set_exception(
+                DataPlaneLinkClosedError(f"Stream {stream_id} has been reset.")
+            )
+            return completion_future
+
+        stream_tracker = self._get_or_create_send_tracker(stream_id)
+        stream_tracker.enqueue_single_segment(
+            packet_type=packet_type,
+            payload_bytes=payload_bytes,
+            base_flags=base_flags,
+            completion_future=completion_future,
+        )
+        self._schedule_stream_if_needed(stream_id)
+        self._flush_send_window(event_loop.time())
+        return completion_future
+
+    def send_stream_reset(self, *, stream_id: int, reason_payload_bytes: bytes) -> None:
+        """Send an immediate `STREAM_RESET` (`sequence_number = 0`) and abort queued outbound segments."""
+        if stream_id < FIRST_CLIENT_FILE_TRANSFER_STREAM_ID:
+            raise DataPlanePacketError("STREAM_RESET is valid only for File Transfer Streams >= 2.")
+        self._reset_stream_ids.add(stream_id)
+        existing_tracker = self._send_trackers_by_stream.pop(stream_id, None)
+        if existing_tracker is not None:
+            existing_tracker.cancel_all_pending(
+                DataPlaneLinkClosedError(f"Stream {stream_id} reset.")
+            )
+        if not self._is_running:
+            return
+        reset_packet_bytes = encode_encrypted_data_plane_packet(
+            packet_type=DataPlanePacketType.STREAM_RESET,
+            session_id=self._session_id,
+            stream_id=stream_id,
+            sequence_number=0,
+            plaintext_bytes=reason_payload_bytes,
+            session_cipher=self._session_cipher,
+        )
+        self._transmit_datagram_bytes(reset_packet_bytes)
 
     def receive_raw_datagram(self, raw_datagram_bytes: bytes) -> None:
         """Parse, authenticate, and process a raw UDP datagram; drop invalid or tampered bytes."""
@@ -302,8 +378,30 @@ class DataPlaneSessionLink:
     ) -> None:
         """Dispatch a decrypted DATA or ACK packet to its Stream handler."""
         packet_header = authenticated_packet.header
-        if packet_header.packet_type == DataPlanePacketType.DATA:
+        if packet_header.packet_type in (
+            DataPlanePacketType.DATA,
+            DataPlanePacketType.STREAM_FIN,
+        ):
             receive_buffer = self._get_or_create_receive_buffer(packet_header.stream_id)
+            if packet_header.stream_id >= FIRST_CLIENT_FILE_TRANSFER_STREAM_ID:
+                selective_acknowledgment, ready_file_segments = (
+                    receive_buffer.accept_ordered_file_segment(
+                        header=packet_header,
+                        plaintext_bytes=authenticated_packet.plaintext_bytes,
+                    )
+                )
+                self._send_acknowledgment_packet(
+                    stream_id=packet_header.stream_id,
+                    echoed_sequence_number=packet_header.sequence_number,
+                    selective_acknowledgment=selective_acknowledgment,
+                )
+                if self._on_file_stream_segment is not None:
+                    for ready_segment in ready_file_segments:
+                        self._on_file_stream_segment(ready_segment)
+                return
+
+            if packet_header.packet_type != DataPlanePacketType.DATA:
+                return
             selective_acknowledgment, ready_messages = receive_buffer.accept_segment(
                 header=packet_header,
                 plaintext_bytes=authenticated_packet.plaintext_bytes,
@@ -316,6 +414,34 @@ class DataPlaneSessionLink:
             if self._on_message_delivered is not None:
                 for ready_message in ready_messages:
                     self._on_message_delivered(ready_message)
+            return
+
+        if packet_header.packet_type == DataPlanePacketType.STREAM_RESET:
+            if packet_header.stream_id < FIRST_CLIENT_FILE_TRANSFER_STREAM_ID:
+                return
+            try:
+                parsed_reset_record = StreamResetRecord.from_wire_json_bytes(
+                    authenticated_packet.plaintext_bytes
+                )
+            except DataPlanePacketError:
+                return
+            self._reset_stream_ids.add(packet_header.stream_id)
+            aborted_tracker = self._send_trackers_by_stream.pop(
+                packet_header.stream_id,
+                None,
+            )
+            if aborted_tracker is not None:
+                aborted_tracker.cancel_all_pending(
+                    DataPlaneLinkClosedError(
+                        f"Remote endpoint reset Stream {packet_header.stream_id}: "
+                        f"{parsed_reset_record.reason}."
+                    )
+                )
+            if self._on_stream_reset is not None:
+                self._on_stream_reset(
+                    packet_header.stream_id,
+                    parsed_reset_record,
+                )
             return
 
         if packet_header.packet_type == DataPlanePacketType.ACK:
@@ -360,11 +486,15 @@ class DataPlaneSessionLink:
             self._flush_send_window(current_monotonic_seconds)
 
     def _flush_send_window(self, current_monotonic_seconds: float) -> None:
-        """Transmit unsent segments in round-robin Stream order up to the CUBIC window."""
+        """Transmit unsent segments in priority + round-robin Stream order up to the CUBIC window."""
         current_in_flight_count = self.in_flight_packet_count
         maximum_allowed_in_flight_count = (
             self._cubic_controller.available_window_packet_count
         )
+        # Keep 1 congestion-window packet slot reserved for real-time chat Streams (0, 1)
+        # so bulk File Transfer Streams (>= 2) can never cause sender-side HoL blocking.
+        bulk_stream_window_limit_packets = max(1, maximum_allowed_in_flight_count - 1)
+        deferred_bulk_stream_ids: list[int] = []
 
         while (
             current_in_flight_count < maximum_allowed_in_flight_count
@@ -373,7 +503,17 @@ class DataPlaneSessionLink:
             scheduled_stream_id = self._round_robin_stream_schedule.popleft()
             self._scheduled_stream_ids.discard(scheduled_stream_id)
             stream_tracker = self._send_trackers_by_stream.get(scheduled_stream_id)
-            if stream_tracker is None:
+            if stream_tracker is None or not stream_tracker.has_unsent_segments:
+                continue
+
+            is_bulk_file_stream = (
+                scheduled_stream_id >= FIRST_CLIENT_FILE_TRANSFER_STREAM_ID
+            )
+            if (
+                is_bulk_file_stream
+                and current_in_flight_count >= bulk_stream_window_limit_packets
+            ):
+                deferred_bulk_stream_ids.append(scheduled_stream_id)
                 continue
 
             next_segment = stream_tracker.pop_next_unsent_segment()
@@ -402,7 +542,18 @@ class DataPlaneSessionLink:
             current_in_flight_count += 1
 
             if stream_tracker.has_unsent_segments:
-                self._schedule_stream_if_needed(scheduled_stream_id)
+                if (
+                    is_bulk_file_stream
+                    and current_in_flight_count >= bulk_stream_window_limit_packets
+                ):
+                    deferred_bulk_stream_ids.append(scheduled_stream_id)
+                else:
+                    self._schedule_stream_if_needed(scheduled_stream_id)
+
+        for deferred_stream_id in deferred_bulk_stream_ids:
+            deferred_tracker = self._send_trackers_by_stream.get(deferred_stream_id)
+            if deferred_tracker is not None and deferred_tracker.has_unsent_segments:
+                self._schedule_stream_if_needed(deferred_stream_id)
 
     def _retransmit_segment(
         self,
@@ -492,7 +643,10 @@ class DataPlaneSessionLink:
         return existing_buffer
 
     def _schedule_stream_if_needed(self, stream_id: int) -> None:
-        """Enqueue stream_id into the round-robin outbound scheduler if not already queued."""
+        """Enqueue stream_id into the scheduler, prioritizing interactive chat Streams (0, 1)."""
         if stream_id not in self._scheduled_stream_ids:
             self._scheduled_stream_ids.add(stream_id)
-            self._round_robin_stream_schedule.append(stream_id)
+            if stream_id < FIRST_CLIENT_FILE_TRANSFER_STREAM_ID:
+                self._round_robin_stream_schedule.appendleft(stream_id)
+            else:
+                self._round_robin_stream_schedule.append(stream_id)
