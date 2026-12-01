@@ -6,6 +6,12 @@
   const workspaceViewElement = document.getElementById("workspace-view");
   const connectFormElement = document.getElementById("connect-form");
   const serverAddressInputElement = document.getElementById("server-address-input");
+  const discoverServersButtonElement = document.getElementById("discover-servers-button");
+  const discoverServersButtonLabelElement = document.getElementById(
+    "discover-servers-button-label"
+  );
+  const discoveryStatusMessageElement = document.getElementById("discovery-status-message");
+  const discoveredServersListElement = document.getElementById("discovered-servers-list");
   const usernameInputElement = document.getElementById("username-input");
   const passwordInputElement = document.getElementById("password-input");
   const connectButtonElement = document.getElementById("connect-button");
@@ -82,6 +88,7 @@
       direct: {},
     },
     hasPrefilledServerAddress: false,
+    isDiscoveringServers: false,
   };
 
   function computeUserInitials(username) {
@@ -162,6 +169,139 @@
     const defaultPort = defaultsObject.server_control_plane_port || 9000;
     serverAddressInputElement.value = `${defaultHost}:${defaultPort}`;
     workspaceState.hasPrefilledServerAddress = true;
+  }
+
+  function setDiscoveryStatusMessage(statusText, statusTone) {
+    discoveryStatusMessageElement.classList.remove(
+      "discovery-status-found",
+      "discovery-status-empty"
+    );
+    if (!statusText) {
+      discoveryStatusMessageElement.hidden = true;
+      discoveryStatusMessageElement.textContent = "";
+      return;
+    }
+    if (statusTone === "found") {
+      discoveryStatusMessageElement.classList.add("discovery-status-found");
+    } else if (statusTone === "empty") {
+      discoveryStatusMessageElement.classList.add("discovery-status-empty");
+    }
+    discoveryStatusMessageElement.textContent = statusText;
+    discoveryStatusMessageElement.hidden = false;
+  }
+
+  function renderDiscoveredServersList(discoveredServers) {
+    discoveredServersListElement.textContent = "";
+    if (!Array.isArray(discoveredServers) || discoveredServers.length === 0) {
+      discoveredServersListElement.hidden = true;
+      return;
+    }
+
+    discoveredServers.forEach((discoveredServer) => {
+      const listItemElement = document.createElement("li");
+      const serverButtonElement = document.createElement("button");
+      serverButtonElement.type = "button";
+      serverButtonElement.className = "discovered-server-button";
+
+      const identityColumnElement = document.createElement("span");
+      const serverNameElement = document.createElement("div");
+      serverNameElement.className = "discovered-server-name";
+      serverNameElement.textContent = discoveredServer.server_name || "LanStream Server";
+
+      const endpointAddressElement = document.createElement("div");
+      endpointAddressElement.className = "discovered-server-endpoint mono-text";
+      endpointAddressElement.textContent = discoveredServer.server_address;
+
+      identityColumnElement.appendChild(serverNameElement);
+      identityColumnElement.appendChild(endpointAddressElement);
+
+      const portsLabelElement = document.createElement("span");
+      portsLabelElement.className = "discovered-server-ports mono-text";
+      portsLabelElement.textContent = `UDP ${discoveredServer.data_plane_port}`;
+
+      serverButtonElement.appendChild(identityColumnElement);
+      serverButtonElement.appendChild(portsLabelElement);
+      serverButtonElement.addEventListener("click", () => {
+        serverAddressInputElement.value = discoveredServer.server_address;
+        workspaceState.hasPrefilledServerAddress = true;
+        setDiscoveryStatusMessage(
+          `Selected ${discoveredServer.server_name || "LanStream Server"} (${discoveredServer.server_address}).`,
+          "found"
+        );
+        usernameInputElement.focus();
+      });
+
+      listItemElement.appendChild(serverButtonElement);
+      discoveredServersListElement.appendChild(listItemElement);
+    });
+
+    discoveredServersListElement.hidden = false;
+  }
+
+  async function runLanServerDiscovery() {
+    if (workspaceState.isDiscoveringServers) {
+      return;
+    }
+    workspaceState.isDiscoveringServers = true;
+    showAuthErrorMessage("");
+    discoverServersButtonElement.disabled = true;
+    discoverServersButtonElement.classList.add("is-discovering");
+    discoverServersButtonLabelElement.textContent = "Scanning...";
+    renderDiscoveredServersList([]);
+    setDiscoveryStatusMessage("Searching LAN for LanStream Servers...", "neutral");
+
+    try {
+      const discoveryResponse = await fetch("/api/discover", {
+        method: "POST",
+      });
+      const discoveryPayload = await discoveryResponse.json();
+      if (!discoveryResponse.ok || !discoveryPayload.ok) {
+        setDiscoveryStatusMessage("", "neutral");
+        showAuthErrorMessage(
+          discoveryPayload.message || "Unable to complete LAN Server Discovery."
+        );
+        return;
+      }
+
+      const discoveredServers = Array.isArray(discoveryPayload.discovered_servers)
+        ? discoveryPayload.discovered_servers
+        : [];
+      if (discoveredServers.length === 0) {
+        renderDiscoveredServersList([]);
+        setDiscoveryStatusMessage(
+          "No LanStream Server found on the LAN. Enter Host:Port manually.",
+          "empty"
+        );
+        return;
+      }
+
+      const primaryDiscoveredServer = discoveredServers[0];
+      serverAddressInputElement.value = primaryDiscoveredServer.server_address;
+      workspaceState.hasPrefilledServerAddress = true;
+      renderDiscoveredServersList(discoveredServers);
+
+      if (discoveredServers.length === 1) {
+        setDiscoveryStatusMessage(
+          `Found ${primaryDiscoveredServer.server_name || "LanStream Server"} at ${primaryDiscoveredServer.server_address}.`,
+          "found"
+        );
+      } else {
+        setDiscoveryStatusMessage(
+          `Found ${discoveredServers.length} LanStream Servers on the LAN. Auto-filled ${primaryDiscoveredServer.server_address}.`,
+          "found"
+        );
+      }
+    } catch (_discoveryError) {
+      setDiscoveryStatusMessage("", "neutral");
+      showAuthErrorMessage(
+        "Local UI Bridge is unreachable. Check that the Client process is running."
+      );
+    } finally {
+      workspaceState.isDiscoveringServers = false;
+      discoverServersButtonElement.disabled = false;
+      discoverServersButtonElement.classList.remove("is-discovering");
+      discoverServersButtonLabelElement.textContent = "Scan LAN";
+    }
   }
 
   function ensureDirectUsernameRegistered(otherUsername) {
@@ -905,6 +1045,14 @@
   messageBodyInputElement.addEventListener("input", () => {
     messageBodyInputElement.style.height = "auto";
     messageBodyInputElement.style.height = `${Math.min(messageBodyInputElement.scrollHeight, 128)}px`;
+  });
+
+  serverAddressInputElement.addEventListener("input", () => {
+    workspaceState.hasPrefilledServerAddress = true;
+  });
+
+  discoverServersButtonElement.addEventListener("click", async () => {
+    await runLanServerDiscovery();
   });
 
   connectFormElement.addEventListener("submit", async (submitEvent) => {

@@ -22,10 +22,13 @@ from lanstream.protocol import (
     OnlineUserPresence,
     ProtocolFrameError,
     RawControlPlaneFrame,
+    ServerDiscoveryPacketError,
     decode_control_plane_frame_payload,
     encode_encrypted_control_plane_frame,
     encode_plaintext_control_plane_frame,
+    encode_server_discovery_response,
     parse_raw_data_plane_datagram,
+    parse_server_discovery_probe,
     validate_disconnect_payload,
     validate_username,
     validate_wire_port_number,
@@ -116,17 +119,26 @@ class LanStreamServer:
         *,
         control_plane_listener_socket: socket.socket | None = None,
         data_plane_udp_socket: socket.socket | None = None,
+        server_discovery_udp_socket: socket.socket | None = None,
     ) -> None:
         """Initialize the LanStream Server with optional raw socket dependency injection."""
         self._server_configuration: ServerConfiguration = server_configuration
         self._injected_listener_socket: socket.socket | None = control_plane_listener_socket
         self._injected_data_plane_udp_socket: socket.socket | None = data_plane_udp_socket
+        self._injected_server_discovery_udp_socket: socket.socket | None = (
+            server_discovery_udp_socket
+        )
         self._control_plane_listener_socket: socket.socket | None = None
         self._data_plane_udp_socket: socket.socket | None = None
+        self._server_discovery_udp_socket: socket.socket | None = None
         self._should_close_listener_socket: bool = control_plane_listener_socket is None
         self._should_close_data_plane_udp_socket: bool = data_plane_udp_socket is None
+        self._should_close_server_discovery_udp_socket: bool = (
+            server_discovery_udp_socket is None
+        )
         self._bound_control_plane_port: int = server_configuration.control_plane_port
         self._bound_data_plane_port: int = server_configuration.data_plane_port
+        self._bound_server_discovery_port: int = server_configuration.server_discovery_port
         self._server_storage: ServerStorage = ServerStorage(
             server_configuration.server_storage_directory,
             should_reset_storage=server_configuration.should_reset_storage,
@@ -141,6 +153,7 @@ class LanStreamServer:
         ] = asyncio.Queue()
         self._accept_loop_task: asyncio.Task[None] | None = None
         self._data_plane_receive_loop_task: asyncio.Task[None] | None = None
+        self._server_discovery_receive_loop_task: asyncio.Task[None] | None = None
         self._chat_routing_worker_task: asyncio.Task[None] | None = None
         self._client_handler_tasks: set[asyncio.Task[None]] = set()
         self._connected_client_sockets: set[socket.socket] = set()
@@ -161,6 +174,11 @@ class LanStreamServer:
     def data_plane_port(self) -> int:
         """Return the bound UDP Data Plane port."""
         return self._bound_data_plane_port
+
+    @property
+    def server_discovery_port(self) -> int:
+        """Return the bound UDP Server Discovery port."""
+        return self._bound_server_discovery_port
 
     @property
     def active_session_count(self) -> int:
@@ -197,46 +215,86 @@ class LanStreamServer:
         self._is_stopping = False
         await self._server_storage.initialize()
 
-        if self._injected_listener_socket is not None:
-            listener_socket = self._injected_listener_socket
-            listener_socket.setblocking(False)
-        else:
-            listener_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            listener_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener_socket.setblocking(False)
-            listener_socket.bind(
-                (
-                    self._server_configuration.bind_address,
-                    self._server_configuration.control_plane_port,
+        listener_socket: socket.socket | None = None
+        udp_data_plane_socket: socket.socket | None = None
+        udp_server_discovery_socket: socket.socket | None = None
+        try:
+            if self._injected_listener_socket is not None:
+                listener_socket = self._injected_listener_socket
+                listener_socket.setblocking(False)
+            else:
+                listener_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listener_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener_socket.setblocking(False)
+                listener_socket.bind(
+                    (
+                        self._server_configuration.bind_address,
+                        self._server_configuration.control_plane_port,
+                    )
                 )
-            )
-            listener_socket.listen(SERVER_LISTEN_BACKLOG_COUNT)
+                listener_socket.listen(SERVER_LISTEN_BACKLOG_COUNT)
 
-        if self._injected_data_plane_udp_socket is not None:
-            udp_data_plane_socket = self._injected_data_plane_udp_socket
-            udp_data_plane_socket.setblocking(False)
-            disable_windows_udp_connection_reset(udp_data_plane_socket)
-        else:
-            udp_data_plane_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            udp_data_plane_socket.setblocking(False)
-            disable_windows_udp_connection_reset(udp_data_plane_socket)
-            udp_data_plane_socket.bind(
-                (
-                    self._server_configuration.bind_address,
-                    self._server_configuration.data_plane_port,
+            if self._injected_data_plane_udp_socket is not None:
+                udp_data_plane_socket = self._injected_data_plane_udp_socket
+                udp_data_plane_socket.setblocking(False)
+                disable_windows_udp_connection_reset(udp_data_plane_socket)
+            else:
+                udp_data_plane_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                udp_data_plane_socket.setblocking(False)
+                disable_windows_udp_connection_reset(udp_data_plane_socket)
+                udp_data_plane_socket.bind(
+                    (
+                        self._server_configuration.bind_address,
+                        self._server_configuration.data_plane_port,
+                    )
                 )
-            )
+
+            if self._injected_server_discovery_udp_socket is not None:
+                udp_server_discovery_socket = self._injected_server_discovery_udp_socket
+                udp_server_discovery_socket.setblocking(False)
+                disable_windows_udp_connection_reset(udp_server_discovery_socket)
+            else:
+                udp_server_discovery_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                udp_server_discovery_socket.setsockopt(
+                    socket.SOL_SOCKET,
+                    socket.SO_REUSEADDR,
+                    1,
+                )
+                udp_server_discovery_socket.setblocking(False)
+                disable_windows_udp_connection_reset(udp_server_discovery_socket)
+                udp_server_discovery_socket.bind(
+                    (
+                        self._server_configuration.bind_address,
+                        self._server_configuration.server_discovery_port,
+                    )
+                )
+        except BaseException:
+            if listener_socket is not None and self._should_close_listener_socket:
+                self._close_socket_quietly(listener_socket)
+            if udp_data_plane_socket is not None and self._should_close_data_plane_udp_socket:
+                self._close_socket_quietly(udp_data_plane_socket)
+            if (
+                udp_server_discovery_socket is not None
+                and self._should_close_server_discovery_udp_socket
+            ):
+                self._close_socket_quietly(udp_server_discovery_socket)
+            raise
 
         self._control_plane_listener_socket = listener_socket
         self._data_plane_udp_socket = udp_data_plane_socket
+        self._server_discovery_udp_socket = udp_server_discovery_socket
         self._bound_control_plane_port = int(listener_socket.getsockname()[1])
         self._bound_data_plane_port = int(udp_data_plane_socket.getsockname()[1])
+        self._bound_server_discovery_port = int(udp_server_discovery_socket.getsockname()[1])
         self._is_running = True
 
         event_loop = asyncio.get_running_loop()
         self._accept_loop_task = event_loop.create_task(self._run_accept_loop())
         self._data_plane_receive_loop_task = event_loop.create_task(
             self._run_data_plane_receive_loop()
+        )
+        self._server_discovery_receive_loop_task = event_loop.create_task(
+            self._run_server_discovery_receive_loop()
         )
         self._chat_routing_worker_task = event_loop.create_task(
             self._run_chat_routing_worker()
@@ -261,6 +319,14 @@ class LanStreamServer:
                 return_exceptions=True,
             )
             self._data_plane_receive_loop_task = None
+
+        if self._server_discovery_receive_loop_task is not None:
+            self._server_discovery_receive_loop_task.cancel()
+            await asyncio.gather(
+                self._server_discovery_receive_loop_task,
+                return_exceptions=True,
+            )
+            self._server_discovery_receive_loop_task = None
 
         # Drain any already-acknowledged inbound chat messages so Server Storage is durable.
         if not self._inbound_chat_routing_queue.empty():
@@ -313,6 +379,13 @@ class LanStreamServer:
         ):
             self._close_socket_quietly(self._data_plane_udp_socket)
         self._data_plane_udp_socket = None
+
+        if (
+            self._server_discovery_udp_socket is not None
+            and self._should_close_server_discovery_udp_socket
+        ):
+            self._close_socket_quietly(self._server_discovery_udp_socket)
+        self._server_discovery_udp_socket = None
 
     async def _run_accept_loop(self) -> None:
         """Continuously accept raw TCP Client connections via loop.sock_accept."""
@@ -384,6 +457,46 @@ class LanStreamServer:
                 continue
 
             target_session.data_plane_link.receive_parsed_raw_datagram(raw_datagram)
+
+    async def _run_server_discovery_receive_loop(self) -> None:
+        """Listen on the raw UDP Server Discovery socket and reply to valid LS probes."""
+        event_loop = asyncio.get_running_loop()
+        udp_server_discovery_socket = self._server_discovery_udp_socket
+        if udp_server_discovery_socket is None:
+            return
+
+        while self._is_running:
+            try:
+                raw_datagram_bytes, client_udp_address = await event_loop.sock_recvfrom(
+                    udp_server_discovery_socket,
+                    MAXIMUM_UDP_DATAGRAM_BUFFER_BYTES,
+                )
+            except asyncio.CancelledError:
+                raise
+            except (ConnectionResetError, OSError):
+                if not self._is_running:
+                    break
+                continue
+
+            try:
+                discovery_probe = parse_server_discovery_probe(raw_datagram_bytes)
+                response_datagram_bytes = encode_server_discovery_response(
+                    client_nonce_hex=discovery_probe.client_nonce_hex,
+                    control_plane_port=self._bound_control_plane_port,
+                    data_plane_port=self._bound_data_plane_port,
+                    server_name=self._server_configuration.server_display_name,
+                )
+            except ServerDiscoveryPacketError:
+                continue
+
+            try:
+                await event_loop.sock_sendto(
+                    udp_server_discovery_socket,
+                    response_datagram_bytes,
+                    client_udp_address,
+                )
+            except OSError:
+                continue
 
     def _handle_delivered_session_stream_message(
         self,

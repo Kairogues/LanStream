@@ -10,6 +10,7 @@ from pathlib import Path
 from lanstream.client.control_plane_client import LanStreamClient
 from lanstream.protocol import (
     DEFAULT_CONTROL_PLANE_PORT,
+    DEFAULT_SERVER_DISCOVERY_PORT,
     validate_network_port,
 )
 from lanstream.ui_bridge import (
@@ -28,6 +29,7 @@ class ClientConfiguration:
     ui_bridge_port: int = DEFAULT_UI_BRIDGE_PORT
     server_host: str | None = None
     server_control_plane_port: int = DEFAULT_CONTROL_PLANE_PORT
+    server_discovery_port: int = DEFAULT_SERVER_DISCOVERY_PORT
     download_directory: Path = DEFAULT_DOWNLOAD_DIRECTORY
 
 
@@ -61,6 +63,13 @@ def build_client_argument_parser() -> argparse.ArgumentParser:
         help=f"Server TCP Control Plane port (default: {DEFAULT_CONTROL_PLANE_PORT}).",
     )
     argument_parser.add_argument(
+        "--discovery-port",
+        dest="server_discovery_port",
+        type=validate_network_port,
+        default=DEFAULT_SERVER_DISCOVERY_PORT,
+        help=f"UDP Server Discovery broadcast port (default: {DEFAULT_SERVER_DISCOVERY_PORT}).",
+    )
+    argument_parser.add_argument(
         "--download-dir",
         dest="download_directory",
         type=Path,
@@ -80,6 +89,7 @@ def parse_client_arguments(
         ui_bridge_port=parsed_arguments.ui_bridge_port,
         server_host=parsed_arguments.server_host,
         server_control_plane_port=parsed_arguments.server_control_plane_port,
+        server_discovery_port=parsed_arguments.server_discovery_port,
         download_directory=parsed_arguments.download_directory,
     )
 
@@ -93,7 +103,9 @@ async def run_client_coroutine(
     resolved_shutdown_event = (
         shutdown_event if shutdown_event is not None else asyncio.Event()
     )
-    async with LanStreamClient() as client:
+    async with LanStreamClient(
+        server_discovery_port=client_configuration.server_discovery_port,
+    ) as client:
         async with UiBridgeServer(
             client=client,
             ui_bridge_port=client_configuration.ui_bridge_port,

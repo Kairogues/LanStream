@@ -34,16 +34,45 @@
         <form id="connect-form" class="auth-form" novalidate>
           <div class="form-field">
             <label for="server-address-input" class="field-label">Server Address <span class="label-hint">(Host:Port)</span></label>
-            <input
-              id="server-address-input"
-              name="server_address"
-              type="text"
-              class="text-input mono-text"
-              placeholder="127.0.0.1:9000"
-              autocomplete="off"
-              spellcheck="false"
-              required
-            >
+            <div class="server-address-row">
+              <input
+                id="server-address-input"
+                name="server_address"
+                type="text"
+                class="text-input mono-text"
+                placeholder="127.0.0.1:9000"
+                autocomplete="off"
+                spellcheck="false"
+                required
+              >
+              <button
+                id="discover-servers-button"
+                type="button"
+                class="discover-servers-button"
+                title="Broadcast a UDP Server Discovery probe on the local network"
+              >
+                <svg class="discover-servers-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 12.55a11 11 0 0 1 14.08 0"></path>
+                  <path d="M1.42 9a16 16 0 0 1 21.16 0"></path>
+                  <path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path>
+                  <circle cx="12" cy="20" r="1"></circle>
+                </svg>
+                <span id="discover-servers-button-label">Scan LAN</span>
+              </button>
+            </div>
+            <div
+              id="discovery-status-message"
+              class="discovery-status-message"
+              role="status"
+              aria-live="polite"
+              hidden
+            ></div>
+            <ul
+              id="discovered-servers-list"
+              class="discovered-servers-list"
+              aria-label="Discovered Servers"
+              hidden
+            ></ul>
           </div>
 
           <div class="form-field">

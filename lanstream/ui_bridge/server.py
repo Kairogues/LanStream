@@ -53,6 +53,7 @@ CLIENT_ERROR_HTTP_STATUS_TABLE: dict[str, int] = {
     str(ControlPlaneErrorCode.USERNAME_ALREADY_ACTIVE): 409,
     str(ControlPlaneErrorCode.INVALID_USERNAME): 400,
     "NOT_CONNECTED": 409,
+    "SERVER_DISCOVERY_ERROR": 503,
     "SERVER_UNREACHABLE": 503,
     "CONTROL_PLANE_ERROR": 502,
 }
@@ -69,6 +70,12 @@ class UiBridgeSessionSnapshotProtocol(Protocol):
 
 class UiBridgeChatMessageProtocol(Protocol):
     """Structural protocol for a Client chat message record."""
+
+    def to_dictionary(self) -> dict[str, object]: ...
+
+
+class UiBridgeDiscoveredServerProtocol(Protocol):
+    """Structural protocol for a discovered LanStream Server endpoint."""
 
     def to_dictionary(self) -> dict[str, object]: ...
 
@@ -120,6 +127,8 @@ class UiBridgeClientProtocol(Protocol):
     ) -> UiBridgeChatMessageProtocol: ...
 
     async def disconnect(self) -> None: ...
+
+    async def discover_servers(self) -> tuple[UiBridgeDiscoveredServerProtocol, ...]: ...
 
     def subscribe_client_events(
         self,
@@ -432,6 +441,14 @@ class UiBridgeServer:
                 )
             return self._handle_send_message_request(http_request)
 
+        if http_request.path == "/api/discover":
+            if http_request.method != "POST":
+                return self._build_method_not_allowed_response(
+                    allowed_method="POST",
+                    route_path="/api/discover",
+                )
+            return await self._handle_discover_servers_request()
+
         return build_json_http_response(
             404,
             {
@@ -662,6 +679,40 @@ class UiBridgeServer:
             {
                 "ok": True,
                 "message": dispatched_message.to_dictionary(),
+            },
+        )
+
+    async def _handle_discover_servers_request(self) -> HttpResponse:
+        """Trigger UDP broadcast Server Discovery via the Client and return discovered endpoints."""
+        try:
+            discovered_servers = await self._client.discover_servers()
+        except Exception as discovery_error:
+            mapped_error_response = self._map_client_exception_to_http_response(
+                discovery_error
+            )
+            if mapped_error_response is not None:
+                return mapped_error_response
+            if isinstance(discovery_error, OSError):
+                return build_json_http_response(
+                    503,
+                    {
+                        "ok": False,
+                        "error_code": "SERVER_DISCOVERY_ERROR",
+                        "message": "Unable to broadcast UDP Server Discovery probe on this network.",
+                    },
+                )
+            raise
+
+        serialized_servers = [
+            discovered_server.to_dictionary()
+            for discovered_server in discovered_servers
+        ]
+        return build_json_http_response(
+            200,
+            {
+                "ok": True,
+                "discovered_servers": serialized_servers,
+                "discovered_count": len(serialized_servers),
             },
         )
 

@@ -99,7 +99,7 @@ async def run_server_coroutine(
             "LanStream Server ready "
             f"(Control Plane TCP {server.bind_address}:{server.control_plane_port}, "
             f"Data Plane UDP {server.bind_address}:{server.data_plane_port}, "
-            f"Server Discovery UDP port {server_configuration.server_discovery_port}, "
+            f"Server Discovery UDP port {server.server_discovery_port}, "
             f"Server Storage {server_configuration.server_storage_directory})",
             flush=True,
         )

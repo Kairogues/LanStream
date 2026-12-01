@@ -13,7 +13,14 @@ from lanstream.client.chat_history_store import (
     ClientChatHistoryStore,
     ClientChatMessage,
 )
+from lanstream.client.server_discovery import (
+    DEFAULT_SERVER_DISCOVERY_TIMEOUT_SECONDS,
+    DiscoveredServerEndpoint,
+    discover_lan_servers,
+)
 from lanstream.protocol import (
+    DEFAULT_SERVER_DISCOVERY_BROADCAST_ADDRESS,
+    DEFAULT_SERVER_DISCOVERY_PORT,
     DIRECT_MESSAGE_STREAM_ID,
     GLOBAL_ROOM_STREAM_ID,
     MAXIMUM_CHAT_MESSAGE_CHARACTER_COUNT,
@@ -142,6 +149,9 @@ class LanStreamClient:
         control_plane_socket: socket.socket | None = None,
         data_plane_udp_socket: socket.socket | None = None,
         connect_timeout_seconds: float = DEFAULT_CONNECT_TIMEOUT_SECONDS,
+        server_discovery_port: int = DEFAULT_SERVER_DISCOVERY_PORT,
+        server_discovery_broadcast_address: str = DEFAULT_SERVER_DISCOVERY_BROADCAST_ADDRESS,
+        server_discovery_timeout_seconds: float = DEFAULT_SERVER_DISCOVERY_TIMEOUT_SECONDS,
     ) -> None:
         """Initialize a Client with optional raw TCP/UDP socket dependency injection."""
         self._injected_control_plane_socket: socket.socket | None = control_plane_socket
@@ -149,6 +159,9 @@ class LanStreamClient:
         self._should_close_control_plane_socket: bool = control_plane_socket is None
         self._should_close_data_plane_udp_socket: bool = data_plane_udp_socket is None
         self._connect_timeout_seconds: float = connect_timeout_seconds
+        self._server_discovery_port: int = server_discovery_port
+        self._server_discovery_broadcast_address: str = server_discovery_broadcast_address
+        self._server_discovery_timeout_seconds: float = server_discovery_timeout_seconds
 
         self._control_plane_socket: socket.socket | None = None
         self._data_plane_udp_socket: socket.socket | None = None
@@ -255,6 +268,32 @@ class LanStreamClient:
     ) -> None:
         """Disconnect cleanly when leaving an async context."""
         await self.disconnect()
+
+    async def discover_servers(
+        self,
+        *,
+        discovery_port: int | None = None,
+        timeout_seconds: float | None = None,
+        broadcast_address: str | None = None,
+    ) -> tuple[DiscoveredServerEndpoint, ...]:
+        """Broadcast a raw UDP Server Discovery probe and return any discovered Servers."""
+        return await discover_lan_servers(
+            discovery_port=(
+                discovery_port
+                if discovery_port is not None
+                else self._server_discovery_port
+            ),
+            timeout_seconds=(
+                timeout_seconds
+                if timeout_seconds is not None
+                else self._server_discovery_timeout_seconds
+            ),
+            broadcast_address=(
+                broadcast_address
+                if broadcast_address is not None
+                else self._server_discovery_broadcast_address
+            ),
+        )
 
     async def connect_and_authenticate(
         self,

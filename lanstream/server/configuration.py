@@ -9,6 +9,7 @@ from lanstream.protocol import (
     DEFAULT_CONTROL_PLANE_PORT,
     DEFAULT_DATA_PLANE_PORT,
     DEFAULT_SERVER_DISCOVERY_PORT,
+    DEFAULT_SERVER_DISPLAY_NAME,
 )
 
 DEFAULT_SERVER_BIND_ADDRESS: str = "0.0.0.0"
@@ -24,6 +25,7 @@ class ServerConfiguration:
     control_plane_port: int = DEFAULT_CONTROL_PLANE_PORT
     data_plane_port: int = DEFAULT_DATA_PLANE_PORT
     server_discovery_port: int = DEFAULT_SERVER_DISCOVERY_PORT
+    server_display_name: str = DEFAULT_SERVER_DISPLAY_NAME
     server_storage_directory: Path = DEFAULT_SERVER_STORAGE_DIRECTORY
     should_reset_storage: bool = False
     maximum_history_messages_per_thread_count: int = (
