@@ -115,77 +115,111 @@ def _cleanup_staging_file_sync(
 class UiBridgeFileCardProtocol(Protocol):
     """Structural protocol for a Client File Card record."""
 
-    def to_dictionary(self) -> dict[str, object]: ...
+    def to_dictionary(self) -> dict[str, object]:
+        """Serialize this File Card record into a JSON-compatible dictionary."""
+        ...
 
 
 class UiBridgeSessionSnapshotProtocol(Protocol):
     """Structural protocol for an authenticated Client Session snapshot."""
 
     @property
-    def is_encrypted(self) -> bool: ...
+    def is_encrypted(self) -> bool:
+        """Return True when the Session holds an active encryption cipher."""
+        ...
 
-    def to_dictionary(self) -> dict[str, object]: ...
+    def to_dictionary(self) -> dict[str, object]:
+        """Serialize this Session snapshot into a JSON-compatible dictionary."""
+        ...
 
 
 class UiBridgeChatMessageProtocol(Protocol):
     """Structural protocol for a Client chat message record."""
 
-    def to_dictionary(self) -> dict[str, object]: ...
+    def to_dictionary(self) -> dict[str, object]:
+        """Serialize this chat message record into a JSON-compatible dictionary."""
+        ...
 
 
 class UiBridgeDiscoveredServerProtocol(Protocol):
     """Structural protocol for a discovered LanStream Server endpoint."""
 
-    def to_dictionary(self) -> dict[str, object]: ...
+    def to_dictionary(self) -> dict[str, object]:
+        """Serialize this discovered Server endpoint into a JSON-compatible dictionary."""
+        ...
 
 
 class UiBridgeSessionEventProtocol(Protocol):
     """Structural protocol for a real-time Client Session, presence, or chat event."""
 
     @property
-    def event_type(self) -> str: ...
+    def event_type(self) -> str:
+        """Return the canonical SSE event name."""
+        ...
 
     @property
-    def payload(self) -> dict[str, object]: ...
+    def payload(self) -> dict[str, object]:
+        """Return the JSON-serializable SSE event payload."""
+        ...
 
 
 class UiBridgeNetworkTelemetryProtocol(Protocol):
     """Structural protocol for a live Client Network Inspector telemetry snapshot."""
 
-    def to_dictionary(self) -> dict[str, object]: ...
+    def to_dictionary(self) -> dict[str, object]:
+        """Serialize this telemetry snapshot into a JSON-compatible dictionary."""
+        ...
 
 
 class UiBridgeClientProtocol(Protocol):
     """Structural protocol decoupling UiBridgeServer from concrete Client imports."""
 
     @property
-    def is_connected(self) -> bool: ...
+    def is_connected(self) -> bool:
+        """Return True when the Client holds an active authenticated Session."""
+        ...
 
     @property
-    def is_server_unreachable(self) -> bool: ...
+    def is_server_unreachable(self) -> bool:
+        """Return True when the Client is in offline-outbox recovery state."""
+        ...
 
     @property
-    def session_snapshot(self) -> UiBridgeSessionSnapshotProtocol | None: ...
+    def session_snapshot(self) -> UiBridgeSessionSnapshotProtocol | None:
+        """Return the active Session snapshot, or None when disconnected."""
+        ...
 
     @property
-    def offline_session_snapshot(self) -> UiBridgeSessionSnapshotProtocol | None: ...
+    def offline_session_snapshot(self) -> UiBridgeSessionSnapshotProtocol | None:
+        """Return the preserved Session metadata while the Server is unreachable."""
+        ...
 
     @property
-    def offline_outbox_count(self) -> int: ...
+    def offline_outbox_count(self) -> int:
+        """Return the number of queued messages awaiting reconnect flush."""
+        ...
 
     @property
-    def online_users(self) -> tuple[OnlineUserPresence, ...]: ...
+    def online_users(self) -> tuple[OnlineUserPresence, ...]:
+        """Return the latest active online Users snapshot."""
+        ...
 
     @property
-    def global_room_messages(self) -> tuple[UiBridgeChatMessageProtocol, ...]: ...
+    def global_room_messages(self) -> tuple[UiBridgeChatMessageProtocol, ...]:
+        """Return ordered Global Room chat messages for the active Session."""
+        ...
 
     @property
     def direct_messages_by_username(
         self,
-    ) -> dict[str, tuple[UiBridgeChatMessageProtocol, ...]]: ...
+    ) -> dict[str, tuple[UiBridgeChatMessageProtocol, ...]]:
+        """Return Direct Message threads keyed by conversation partner username."""
+        ...
 
     @property
-    def file_cards(self) -> tuple[UiBridgeFileCardProtocol, ...]: ...
+    def file_cards(self) -> tuple[UiBridgeFileCardProtocol, ...]:
+        """Return visible File Card records for the active Session."""
+        ...
 
     async def connect_and_authenticate(
         self,
@@ -193,17 +227,25 @@ class UiBridgeClientProtocol(Protocol):
         server_control_plane_port: int,
         username: str,
         password: str,
-    ) -> UiBridgeSessionSnapshotProtocol: ...
+    ) -> UiBridgeSessionSnapshotProtocol:
+        """Connect to the Server Control Plane, negotiate keys, and authenticate."""
+        ...
 
-    async def reconnect(self) -> UiBridgeSessionSnapshotProtocol: ...
+    async def reconnect(self) -> UiBridgeSessionSnapshotProtocol:
+        """Reconnect using preserved offline credentials and flush the Offline Outbox."""
+        ...
 
-    def start_global_message(self, body: str) -> UiBridgeChatMessageProtocol: ...
+    def start_global_message(self, body: str) -> UiBridgeChatMessageProtocol:
+        """Queue or transmit a Global Room chat message on Stream 0."""
+        ...
 
     def start_direct_message(
         self,
         recipient_username: str,
         body: str,
-    ) -> UiBridgeChatMessageProtocol: ...
+    ) -> UiBridgeChatMessageProtocol:
+        """Queue or transmit a Direct Message to recipient_username on Stream 1."""
+        ...
 
     async def start_file_upload(
         self,
@@ -213,28 +255,44 @@ class UiBridgeClientProtocol(Protocol):
         recipient_username: str | None = None,
         display_filename: str | None = None,
         should_delete_source_after_upload: bool = False,
-    ) -> UiBridgeFileCardProtocol: ...
+    ) -> UiBridgeFileCardProtocol:
+        """Upload a local file to Server Storage over a dedicated even Stream."""
+        ...
 
-    async def start_file_download(self, file_id: str) -> UiBridgeFileCardProtocol: ...
+    async def start_file_download(self, file_id: str) -> UiBridgeFileCardProtocol:
+        """Request and receive an on-demand File Transfer from Server Storage."""
+        ...
 
-    def get_verified_download_file(self, file_id: str) -> tuple[str, Path] | None: ...
+    def get_verified_download_file(self, file_id: str) -> tuple[str, Path] | None:
+        """Return the verified local download filename and path if available."""
+        ...
 
     def build_network_telemetry_snapshot(
         self,
-    ) -> UiBridgeNetworkTelemetryProtocol: ...
+    ) -> UiBridgeNetworkTelemetryProtocol:
+        """Build a live Network Inspector telemetry snapshot for the Client."""
+        ...
 
-    async def disconnect(self) -> None: ...
+    async def disconnect(self) -> None:
+        """Gracefully close the active Session and clear Client runtime state."""
+        ...
 
-    async def discover_servers(self) -> tuple[UiBridgeDiscoveredServerProtocol, ...]: ...
+    async def discover_servers(self) -> tuple[UiBridgeDiscoveredServerProtocol, ...]:
+        """Broadcast a UDP Server Discovery probe and return responding Servers."""
+        ...
 
     def subscribe_client_events(
         self,
-    ) -> asyncio.Queue[UiBridgeSessionEventProtocol]: ...
+    ) -> asyncio.Queue[UiBridgeSessionEventProtocol]:
+        """Register and return a queue receiving live Client SSE events."""
+        ...
 
     def unsubscribe_client_events(
         self,
         subscriber_queue: asyncio.Queue[UiBridgeSessionEventProtocol],
-    ) -> None: ...
+    ) -> None:
+        """Remove a previously registered Client SSE event queue."""
+        ...
 
 
 class UiBridgeServer:

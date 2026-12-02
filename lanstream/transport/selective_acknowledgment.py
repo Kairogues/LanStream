@@ -288,7 +288,7 @@ class StreamSendTracker:
 
     @property
     def stream_id(self) -> int:
-        """Return the Stream identifier owned by this send tracker."""
+        """Return the Stream identifier owned by this send window."""
         return self._stream_id
 
     @property
