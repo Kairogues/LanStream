@@ -211,8 +211,29 @@ class ClientFileTransferManager:
         self._active_upload_tasks_by_stream.clear()
         self._active_awaiting_ready_file_id = None
 
-    async def stop_all_transfers(self) -> None:
-        """Cancel all active upload/download tasks, delete `.part` files, and fail pending futures."""
+    async def stop_all_transfers(
+        self,
+        *,
+        data_plane_link: DataPlaneSessionLink | None = None,
+        should_mark_interrupted: bool = False,
+    ) -> None:
+        """Emit STREAM_RESET, cancel active upload/download tasks, delete `.part` files, and fail futures."""
+        active_upload_streams = list(self._active_upload_file_ids_by_stream.items())
+        active_download_stream_ids = list(self._inbound_download_streams.keys())
+        if data_plane_link is not None:
+            for upload_stream_id, _ in active_upload_streams:
+                self._send_reset_quietly(
+                    data_plane_link,
+                    upload_stream_id,
+                    "client_disconnected",
+                )
+            for download_stream_id in active_download_stream_ids:
+                self._send_reset_quietly(
+                    data_plane_link,
+                    download_stream_id,
+                    "client_disconnected",
+                )
+
         all_tasks = list(self._background_transfer_tasks)
         for stream_state in self._inbound_download_streams.values():
             if stream_state.worker_task is not None:
@@ -227,6 +248,27 @@ class ClientFileTransferManager:
         self._active_upload_tasks_by_stream.clear()
         self._inbound_download_streams.clear()
         self._completed_or_aborted_download_streams.clear()
+
+        if should_mark_interrupted:
+            for stored_card in self._history_store.file_cards:
+                if stored_card.transfer_state in (
+                    FileTransferState.UPLOADING,
+                    FileTransferState.DOWNLOADING,
+                ):
+                    interrupted_card = self._history_store.upsert_file_card(
+                        replace(
+                            stored_card,
+                            transfer_state=FileTransferState.INTERRUPTED,
+                        )
+                    )
+                    self._publish_event(
+                        "file_transfer_progress",
+                        {"file_card": interrupted_card.to_dictionary()},
+                    )
+                    self._publish_event(
+                        "file_card",
+                        {"file_card": interrupted_card.to_dictionary()},
+                    )
 
         interrupted_error = ConnectionError(
             "Session closed before File Transfer completed."

@@ -7,18 +7,22 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 import socket
+import time
 
 from lanstream.protocol import (
     DATA_PLANE_FLAG_RETRANSMISSION,
     FIRST_CLIENT_FILE_TRANSFER_STREAM_ID,
+    GLOBAL_ROOM_STREAM_ID,
     AuthenticatedDataPlanePacket,
     DataPlanePacketError,
     DataPlanePacketType,
     RawDataPlaneDatagram,
     SelectiveAcknowledgmentExtension,
     StreamResetRecord,
+    decode_heartbeat_timestamp_payload,
     decrypt_data_plane_datagram,
     encode_encrypted_data_plane_packet,
+    encode_heartbeat_timestamp_payload,
     parse_raw_data_plane_datagram,
 )
 from lanstream.security import AesGcmSessionCipher, CryptographicVerificationError
@@ -79,6 +83,7 @@ class DataPlaneTelemetrySnapshot:
 MessageDeliveredCallback = Callable[[DeliveredStreamMessage], None]
 FileStreamSegmentCallback = Callable[[DeliveredFileStreamSegment], None]
 StreamResetCallback = Callable[[int, StreamResetRecord], None]
+AuthenticatedActivityCallback = Callable[[], None]
 
 
 class DataPlaneSessionLink:
@@ -94,6 +99,7 @@ class DataPlaneSessionLink:
         on_message_delivered: MessageDeliveredCallback | None = None,
         on_file_stream_segment: FileStreamSegmentCallback | None = None,
         on_stream_reset: StreamResetCallback | None = None,
+        on_authenticated_activity: AuthenticatedActivityCallback | None = None,
         initial_retransmission_timeout_seconds: float = INITIAL_RETRANSMISSION_TIMEOUT_SECONDS,
         retransmission_check_interval_seconds: float = DEFAULT_RETRANSMISSION_CHECK_INTERVAL_SECONDS,
         initial_congestion_window_packets: float = INITIAL_CONGESTION_WINDOW_PACKETS,
@@ -110,6 +116,9 @@ class DataPlaneSessionLink:
             on_file_stream_segment
         )
         self._on_stream_reset: StreamResetCallback | None = on_stream_reset
+        self._on_authenticated_activity: AuthenticatedActivityCallback | None = (
+            on_authenticated_activity
+        )
         self._retransmission_check_interval_seconds: float = (
             retransmission_check_interval_seconds
         )
@@ -131,6 +140,9 @@ class DataPlaneSessionLink:
         self._scheduled_stream_ids: set[int] = set()
 
         self._next_link_transmission_order: int = 0
+        self._next_heartbeat_sequence_number: int = 1
+        self._heartbeats_sent_count: int = 0
+        self._heartbeats_acknowledged_count: int = 0
         self._fast_retransmission_count: int = 0
         self._timeout_retransmission_count: int = 0
         self._timer_task: asyncio.Task[None] | None = None
@@ -154,6 +166,16 @@ class DataPlaneSessionLink:
             stream_tracker.in_flight_segment_count
             for stream_tracker in self._send_trackers_by_stream.values()
         )
+
+    @property
+    def heartbeats_sent_count(self) -> int:
+        """Return total UDP HEARTBEAT keepalive packets transmitted by this link."""
+        return self._heartbeats_sent_count
+
+    @property
+    def heartbeats_acknowledged_count(self) -> int:
+        """Return total UDP HEARTBEAT_ACK responses authenticated by this link."""
+        return self._heartbeats_acknowledged_count
 
     def build_telemetry_snapshot(self) -> DataPlaneTelemetrySnapshot:
         """Capture an immutable snapshot of CUBIC window, round-trip time, and SACK retransmissions."""
@@ -280,6 +302,34 @@ class DataPlaneSessionLink:
         self._flush_send_window(event_loop.time())
         return completion_future
 
+    def send_heartbeat(
+        self,
+        utc_timestamp_milliseconds: int | None = None,
+    ) -> int:
+        """Transmit an encrypted UDP HEARTBEAT carrying an 8-byte UTC millisecond timestamp."""
+        if not self._is_running:
+            raise DataPlaneLinkClosedError("Data Plane link is not running.")
+        heartbeat_sequence_number = self._next_heartbeat_sequence_number
+        self._next_heartbeat_sequence_number += 1
+        resolved_timestamp_milliseconds = (
+            utc_timestamp_milliseconds
+            if utc_timestamp_milliseconds is not None
+            else int(time.time() * 1000)
+        )
+        heartbeat_packet_bytes = encode_encrypted_data_plane_packet(
+            packet_type=DataPlanePacketType.HEARTBEAT,
+            session_id=self._session_id,
+            stream_id=GLOBAL_ROOM_STREAM_ID,
+            sequence_number=heartbeat_sequence_number,
+            plaintext_bytes=encode_heartbeat_timestamp_payload(
+                resolved_timestamp_milliseconds
+            ),
+            session_cipher=self._session_cipher,
+        )
+        self._transmit_datagram_bytes(heartbeat_packet_bytes)
+        self._heartbeats_sent_count += 1
+        return heartbeat_sequence_number
+
     def send_stream_reset(self, *, stream_id: int, reason_payload_bytes: bytes) -> None:
         """Send an immediate `STREAM_RESET` (`sequence_number = 0`) and abort queued outbound segments."""
         if stream_id < FIRST_CLIENT_FILE_TRANSFER_STREAM_ID:
@@ -376,8 +426,39 @@ class DataPlaneSessionLink:
         authenticated_packet: AuthenticatedDataPlanePacket,
         current_monotonic_seconds: float,
     ) -> None:
-        """Dispatch a decrypted DATA or ACK packet to its Stream handler."""
+        """Dispatch a decrypted Data Plane packet to its Stream or heartbeat handler."""
+        if self._on_authenticated_activity is not None:
+            self._on_authenticated_activity()
+
         packet_header = authenticated_packet.header
+        if packet_header.packet_type == DataPlanePacketType.HEARTBEAT:
+            try:
+                decode_heartbeat_timestamp_payload(
+                    authenticated_packet.plaintext_bytes
+                )
+            except DataPlanePacketError:
+                return
+            heartbeat_acknowledgment_packet_bytes = encode_encrypted_data_plane_packet(
+                packet_type=DataPlanePacketType.HEARTBEAT_ACK,
+                session_id=self._session_id,
+                stream_id=packet_header.stream_id,
+                sequence_number=packet_header.sequence_number,
+                plaintext_bytes=authenticated_packet.plaintext_bytes,
+                session_cipher=self._session_cipher,
+            )
+            self._transmit_datagram_bytes(heartbeat_acknowledgment_packet_bytes)
+            return
+
+        if packet_header.packet_type == DataPlanePacketType.HEARTBEAT_ACK:
+            try:
+                decode_heartbeat_timestamp_payload(
+                    authenticated_packet.plaintext_bytes
+                )
+            except DataPlanePacketError:
+                return
+            self._heartbeats_acknowledged_count += 1
+            return
+
         if packet_header.packet_type in (
             DataPlanePacketType.DATA,
             DataPlanePacketType.STREAM_FIN,

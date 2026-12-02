@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 import socket
@@ -25,8 +26,10 @@ from lanstream.client.server_discovery import (
     discover_lan_servers,
 )
 from lanstream.protocol import (
+    DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
     DEFAULT_SERVER_DISCOVERY_BROADCAST_ADDRESS,
     DEFAULT_SERVER_DISCOVERY_PORT,
+    DEFAULT_SESSION_INACTIVITY_TIMEOUT_SECONDS,
     DIRECT_MESSAGE_STREAM_ID,
     GLOBAL_ROOM_STREAM_ID,
     MAXIMUM_CHAT_MESSAGE_CHARACTER_COUNT,
@@ -73,6 +76,7 @@ DEFAULT_CONNECT_TIMEOUT_SECONDS: float = 5.0
 DEFAULT_MESSAGE_DELIVERY_TIMEOUT_SECONDS: float = 5.0
 DEFAULT_FILE_TRANSFER_TIMEOUT_SECONDS: float = 30.0
 DEFAULT_CLIENT_DOWNLOAD_DIRECTORY: Path = Path("downloads")
+HEARTBEAT_TIMEOUT_DISCONNECT_REASON: str = "heartbeat_timeout"
 
 
 def _format_utc_timestamp_iso() -> str:
@@ -152,6 +156,17 @@ class ClientSessionEvent:
     payload: dict[str, object]
 
 
+@dataclass(frozen=True)
+class _ReconnectCredentials:
+    """In-memory credentials retained during OfflineReconnecting to allow one-click reconnect."""
+
+    server_host: str
+    server_control_plane_port: int
+    username: str
+    password: str = field(repr=False)
+    last_session_snapshot: ClientSessionSnapshot
+
+
 class LanStreamClient:
     """Client runtime managing raw TCP Control Plane and reliable UDP Data Plane state."""
 
@@ -165,8 +180,14 @@ class LanStreamClient:
         server_discovery_broadcast_address: str = DEFAULT_SERVER_DISCOVERY_BROADCAST_ADDRESS,
         server_discovery_timeout_seconds: float = DEFAULT_SERVER_DISCOVERY_TIMEOUT_SECONDS,
         download_directory: Path = DEFAULT_CLIENT_DOWNLOAD_DIRECTORY,
+        heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+        inactivity_timeout_seconds: float = DEFAULT_SESSION_INACTIVITY_TIMEOUT_SECONDS,
     ) -> None:
         """Initialize a Client with optional raw TCP/UDP socket dependency injection."""
+        if heartbeat_interval_seconds <= 0:
+            raise ValueError("heartbeat_interval_seconds must be > 0.")
+        if inactivity_timeout_seconds <= 0:
+            raise ValueError("inactivity_timeout_seconds must be > 0.")
         self._injected_control_plane_socket: socket.socket | None = control_plane_socket
         self._injected_data_plane_udp_socket: socket.socket | None = data_plane_udp_socket
         self._should_close_control_plane_socket: bool = control_plane_socket is None
@@ -176,6 +197,8 @@ class LanStreamClient:
         self._server_discovery_broadcast_address: str = server_discovery_broadcast_address
         self._server_discovery_timeout_seconds: float = server_discovery_timeout_seconds
         self._download_directory: Path = download_directory
+        self._heartbeat_interval_seconds: float = heartbeat_interval_seconds
+        self._inactivity_timeout_seconds: float = inactivity_timeout_seconds
 
         self._control_plane_socket: socket.socket | None = None
         self._data_plane_udp_socket: socket.socket | None = None
@@ -192,22 +215,46 @@ class LanStreamClient:
             )
         )
         self._outbound_delivery_futures: dict[str, asyncio.Future[None]] = {}
+        self._inflight_outbound_records: dict[str, ChatMessageRecord] = {}
+        self._offline_outbox: deque[ChatMessageRecord] = deque()
         self._download_request_lock: asyncio.Lock = asyncio.Lock()
 
         self._frame_buffer: ControlPlaneFrameBuffer = ControlPlaneFrameBuffer()
         self._send_lock: asyncio.Lock = asyncio.Lock()
         self._receive_loop_task: asyncio.Task[None] | None = None
         self._udp_receive_loop_task: asyncio.Task[None] | None = None
+        self._heartbeat_loop_task: asyncio.Task[None] | None = None
+        self._last_server_activity_monotonic_seconds: float = 0.0
+        self._disconnect_reason_override: str | None = None
         self._presence_queues: set[asyncio.Queue[tuple[OnlineUserPresence, ...]]] = set()
         self._incoming_message_queues: set[asyncio.Queue[ClientChatMessage]] = set()
         self._file_card_queues: set[asyncio.Queue[ClientFileCard]] = set()
         self._event_queues: set[asyncio.Queue[ClientSessionEvent]] = set()
         self._is_connected: bool = False
+        self._is_server_unreachable: bool = False
+        self._reconnect_credentials: _ReconnectCredentials | None = None
 
     @property
     def is_connected(self) -> bool:
         """Return True when this Client currently holds an active authenticated Session."""
         return self._is_connected
+
+    @property
+    def is_server_unreachable(self) -> bool:
+        """Return True when an authenticated Session dropped and is waiting to reconnect."""
+        return self._is_server_unreachable
+
+    @property
+    def offline_session_snapshot(self) -> ClientSessionSnapshot | None:
+        """Return the last authenticated Session snapshot while in OfflineReconnecting mode."""
+        if not self._is_server_unreachable or self._reconnect_credentials is None:
+            return None
+        return self._reconnect_credentials.last_session_snapshot
+
+    @property
+    def offline_outbox_count(self) -> int:
+        """Return the number of text messages waiting in the in-memory Offline Outbox."""
+        return len(self._offline_outbox)
 
     @property
     def session_snapshot(self) -> ClientSessionSnapshot | None:
@@ -238,6 +285,20 @@ class LanStreamClient:
     def download_directory(self) -> Path:
         """Return the local directory storing SHA-256-verified downloaded files."""
         return self._download_directory
+
+    @property
+    def heartbeats_sent_count(self) -> int:
+        """Return the number of UDP HEARTBEAT packets sent on the active Data Plane link."""
+        if self._data_plane_link is None:
+            return 0
+        return self._data_plane_link.heartbeats_sent_count
+
+    @property
+    def heartbeats_acknowledged_count(self) -> int:
+        """Return the number of UDP HEARTBEAT_ACK packets received on the active link."""
+        if self._data_plane_link is None:
+            return 0
+        return self._data_plane_link.heartbeats_acknowledged_count
 
     def get_verified_download_file(self, file_id: str) -> tuple[str, Path] | None:
         """Return `(filename, verified_file_path)` when file_id has been downloaded and verified."""
@@ -286,14 +347,51 @@ class LanStreamClient:
         for subscriber_queue in list(self._event_queues):
             subscriber_queue.put_nowait(published_event)
 
-    @staticmethod
-    def _build_disconnected_event_payload(disconnect_reason: str) -> dict[str, object]:
+    def _build_disconnected_event_payload(
+        self,
+        disconnect_reason: str,
+        *,
+        is_server_unreachable: bool = False,
+    ) -> dict[str, object]:
         """Construct the standardized session_disconnected event payload."""
+        if is_server_unreachable and self._reconnect_credentials is not None:
+            return {
+                "reason": disconnect_reason,
+                "is_connected": False,
+                "is_encrypted": False,
+                "is_server_unreachable": True,
+                "session": None,
+                "offline_session": (
+                    self._reconnect_credentials.last_session_snapshot.to_dictionary()
+                ),
+                "offline_outbox_count": len(self._offline_outbox),
+                "online_users": [],
+                "global_room_messages": [
+                    message_record.to_dictionary()
+                    for message_record in self._chat_history_store.global_room_messages
+                ],
+                "direct_messages": {
+                    other_username: [
+                        message_record.to_dictionary()
+                        for message_record in thread_messages
+                    ]
+                    for other_username, thread_messages in (
+                        self._chat_history_store.direct_messages_by_username.items()
+                    )
+                },
+                "file_cards": [
+                    file_card.to_dictionary()
+                    for file_card in self._chat_history_store.file_cards
+                ],
+            }
         return {
             "reason": disconnect_reason,
             "is_connected": False,
             "is_encrypted": False,
+            "is_server_unreachable": False,
             "session": None,
+            "offline_session": None,
+            "offline_outbox_count": 0,
             "online_users": [],
             "global_room_messages": [],
             "direct_messages": {},
@@ -339,6 +437,26 @@ class LanStreamClient:
             ),
         )
 
+    async def reconnect(self) -> ClientSessionSnapshot:
+        """Re-run X25519 handshake and authentication after Server outage and flush Offline Outbox."""
+        if self._is_connected:
+            raise ClientControlPlaneError(
+                "Client already holds an active Session.",
+                error_code="ALREADY_CONNECTED",
+            )
+        if self._reconnect_credentials is None:
+            raise ClientControlPlaneError(
+                "No previous Session available to reconnect.",
+                error_code="NO_RECONNECT_SESSION",
+            )
+        credentials = self._reconnect_credentials
+        return await self.connect_and_authenticate(
+            server_host=credentials.server_host,
+            server_control_plane_port=credentials.server_control_plane_port,
+            username=credentials.username,
+            password=credentials.password,
+        )
+
     async def connect_and_authenticate(
         self,
         server_host: str,
@@ -350,10 +468,20 @@ class LanStreamClient:
         if self._is_connected:
             raise ClientControlPlaneError("Client already holds an active Session.")
 
+        is_resuming_offline_session = (
+            self._is_server_unreachable
+            and self._reconnect_credentials is not None
+            and self._reconnect_credentials.username == username
+        )
+
         event_loop = asyncio.get_running_loop()
         self._frame_buffer = ControlPlaneFrameBuffer()
         self._online_users = ()
-        self._clear_conversation_history()
+        if not is_resuming_offline_session:
+            self._is_server_unreachable = False
+            self._reconnect_credentials = None
+            self._offline_outbox.clear()
+            self._clear_conversation_history()
         self._file_transfer_manager.reset_for_new_session()
 
         control_plane_socket = self._prepare_control_plane_socket()
@@ -472,16 +600,30 @@ class LanStreamClient:
                 on_message_delivered=self._handle_delivered_data_plane_message,
                 on_file_stream_segment=self._handle_delivered_file_stream_segment,
                 on_stream_reset=self._handle_inbound_stream_reset,
+                on_authenticated_activity=self._record_server_activity,
             )
             await data_plane_link.start()
             self._data_plane_link = data_plane_link
             self._session_snapshot = snapshot
+            self._reconnect_credentials = _ReconnectCredentials(
+                server_host=server_host,
+                server_control_plane_port=server_control_plane_port,
+                username=snapshot.username,
+                password=password,
+                last_session_snapshot=snapshot,
+            )
+            self._is_server_unreachable = False
+            self._disconnect_reason_override = None
+            self._last_server_activity_monotonic_seconds = event_loop.time()
             self._is_connected = True
             self._publish_client_event(
                 "session_connected",
                 {
                     "is_connected": True,
                     "is_encrypted": snapshot.is_encrypted,
+                    "is_server_unreachable": False,
+                    "is_resumed_session": is_resuming_offline_session,
+                    "offline_outbox_count": len(self._offline_outbox),
                     "session": snapshot.to_dictionary(),
                 },
             )
@@ -491,6 +633,10 @@ class LanStreamClient:
             self._receive_loop_task = event_loop.create_task(
                 self._run_control_plane_receive_loop()
             )
+            self._heartbeat_loop_task = event_loop.create_task(
+                self._run_heartbeat_loop()
+            )
+            self._flush_offline_outbox()
             return snapshot
         except BaseException:
             if self._data_plane_link is not None:
@@ -597,6 +743,10 @@ class LanStreamClient:
         should_delete_source_after_upload: bool,
     ) -> tuple[ClientFileCard, asyncio.Future[ClientFileCard]]:
         """Validate Session state and delegate streaming upload startup to ClientFileTransferManager."""
+        if self._is_server_unreachable:
+            raise ServerUnreachableError(
+                "Server unreachable — reconnect before uploading files."
+            )
         if (
             not self._is_connected
             or self._session_snapshot is None
@@ -652,6 +802,10 @@ class LanStreamClient:
         ready_timeout_seconds: float,
     ) -> tuple[ClientFileCard, asyncio.Future[CompletedFileDownload]]:
         """Send `REQUEST_FILE_DOWNLOAD` under lock and await `DOWNLOAD_READY` or `FILE_NOT_FOUND`."""
+        if self._is_server_unreachable:
+            raise ServerUnreachableError(
+                "Server unreachable — reconnect before downloading files."
+            )
         if (
             not self._is_connected
             or self._control_plane_socket is None
@@ -696,9 +850,16 @@ class LanStreamClient:
             return ready_card, completion_future
 
     async def disconnect(self) -> None:
-        """Gracefully send DISCONNECT and close the Client's TCP and UDP sockets."""
+        """Gracefully send STREAM_RESET on active transfers, send DISCONNECT, and close sockets."""
         has_active_connection = self._is_connected
+        has_unreachable_server_state = self._is_server_unreachable
         self._is_connected = False
+        self._is_server_unreachable = False
+        self._reconnect_credentials = None
+        self._offline_outbox.clear()
+        self._inflight_outbound_records.clear()
+
+        await self._stop_data_plane_runtime(should_mark_interrupted=False)
 
         if (
             has_active_connection
@@ -725,13 +886,15 @@ class LanStreamClient:
             await asyncio.gather(self._receive_loop_task, return_exceptions=True)
             self._receive_loop_task = None
 
-        await self._stop_data_plane_runtime()
         self._reset_session_resources()
         self._clear_conversation_history()
-        if has_active_connection:
+        if has_active_connection or has_unreachable_server_state:
             self._publish_client_event(
                 "session_disconnected",
-                self._build_disconnected_event_payload(str(DisconnectReason.USER_REQUESTED)),
+                self._build_disconnected_event_payload(
+                    str(DisconnectReason.USER_REQUESTED),
+                    is_server_unreachable=False,
+                ),
             )
 
     def _start_outbound_chat_message(
@@ -741,16 +904,25 @@ class LanStreamClient:
         recipient_username: str | None,
         body: str,
     ) -> ClientChatMessage:
-        """Validate, store, publish, and enqueue an outbound Stream 0 or Stream 1 message."""
+        """Validate, store, publish, and either dispatch over UDP or queue in Offline Outbox."""
+        active_username: str | None = None
+        is_dispatching_online = False
         if (
-            not self._is_connected
-            or self._session_snapshot is None
-            or self._data_plane_link is None
+            self._is_connected
+            and self._session_snapshot is not None
+            and self._data_plane_link is not None
         ):
+            active_username = self._session_snapshot.username
+            is_dispatching_online = True
+        elif self._is_server_unreachable and self._reconnect_credentials is not None:
+            active_username = self._reconnect_credentials.username
+            is_dispatching_online = False
+        else:
             raise ClientControlPlaneError(
                 "Connect to a LanStream Server before sending messages.",
                 error_code="NOT_CONNECTED",
             )
+
         if not isinstance(body, str) or len(body.strip()) == 0:
             raise ValueError("Chat message body must be a non-empty string.")
         if len(body) > MAXIMUM_CHAT_MESSAGE_CHARACTER_COUNT:
@@ -759,36 +931,65 @@ class LanStreamClient:
             )
 
         validated_recipient: str | None = None
-        target_stream_id = GLOBAL_ROOM_STREAM_ID
         if scope == ChatScope.DIRECT:
             if not isinstance(recipient_username, str):
                 raise ValueError("Direct Message requires a recipient username.")
             validated_recipient = validate_username(recipient_username.strip())
-            if validated_recipient == self._session_snapshot.username:
+            if validated_recipient == active_username:
                 raise ValueError("Direct Messages must target another User.")
-            target_stream_id = DIRECT_MESSAGE_STREAM_ID
 
         wire_record = ChatMessageRecord(
             message_id=str(uuid.uuid4()),
-            sender_username=self._session_snapshot.username,
+            sender_username=active_username,
             scope=scope,
             body=body,
             sent_at_iso=_format_utc_timestamp_iso(),
             recipient_username=validated_recipient,
         )
+        initial_delivery_state = (
+            MessageDeliveryState.SENDING
+            if is_dispatching_online
+            else MessageDeliveryState.QUEUED
+        )
         initial_client_message = ClientChatMessage.from_wire_record(
             wire_record,
-            delivery_state=MessageDeliveryState.SENDING,
+            delivery_state=initial_delivery_state,
         )
         self._chat_history_store.store_message(
             initial_client_message,
-            local_username=self._session_snapshot.username,
+            local_username=active_username,
         )
+        if not is_dispatching_online:
+            self._offline_outbox.append(wire_record)
+            self._publish_client_event(
+                "chat_message",
+                {
+                    "message": initial_client_message.to_dictionary(),
+                    "offline_outbox_count": len(self._offline_outbox),
+                },
+            )
+            return initial_client_message
+
         self._publish_client_event(
             "chat_message",
             {"message": initial_client_message.to_dictionary()},
         )
+        self._enqueue_wire_chat_record_on_data_plane(wire_record)
+        return initial_client_message
 
+    def _enqueue_wire_chat_record_on_data_plane(
+        self,
+        wire_record: ChatMessageRecord,
+    ) -> None:
+        """Enqueue a validated ChatMessageRecord onto Stream 0 or Stream 1 and track ACK."""
+        if self._data_plane_link is None:
+            return
+        target_stream_id = (
+            DIRECT_MESSAGE_STREAM_ID
+            if wire_record.scope == ChatScope.DIRECT
+            else GLOBAL_ROOM_STREAM_ID
+        )
+        self._inflight_outbound_records[wire_record.message_id] = wire_record
         delivery_future = self._data_plane_link.enqueue_reliable_message(
             stream_id=target_stream_id,
             payload_bytes=wire_record.to_wire_json_bytes(),
@@ -802,7 +1003,58 @@ class LanStreamClient:
                 )
             )
         )
-        return initial_client_message
+
+    def _update_and_publish_delivery_state(
+        self,
+        *,
+        message_id: str,
+        delivery_state: MessageDeliveryState,
+    ) -> None:
+        """Update delivery_state in local history and publish a message_delivery SSE event."""
+        updated_message = self._chat_history_store.update_delivery_state(
+            message_id=message_id,
+            delivery_state=delivery_state,
+        )
+        if updated_message is not None:
+            self._publish_client_event(
+                "message_delivery",
+                {
+                    "message_id": updated_message.message_id,
+                    "scope": str(updated_message.scope),
+                    "recipient_username": updated_message.recipient_username,
+                    "delivery_state": str(updated_message.delivery_state),
+                    "offline_outbox_count": len(self._offline_outbox),
+                },
+            )
+
+    def _flush_offline_outbox(self) -> None:
+        """Flush queued in-memory Offline Outbox messages in strict FIFO order after reconnect."""
+        if not self._is_connected or self._data_plane_link is None:
+            return
+        while self._offline_outbox:
+            queued_wire_record = self._offline_outbox.popleft()
+            self._update_and_publish_delivery_state(
+                message_id=queued_wire_record.message_id,
+                delivery_state=MessageDeliveryState.SENDING,
+            )
+            self._enqueue_wire_chat_record_on_data_plane(queued_wire_record)
+
+    def _requeue_unacknowledged_outbound_messages(self) -> None:
+        """Preserve any unacknowledged in-flight chat messages at the front of Offline Outbox."""
+        if not self._inflight_outbound_records:
+            return
+        unacknowledged_records = list(self._inflight_outbound_records.values())
+        self._inflight_outbound_records.clear()
+        self._outbound_delivery_futures.clear()
+        existing_queued_ids = {record.message_id for record in self._offline_outbox}
+        for unacknowledged_record in reversed(unacknowledged_records):
+            if unacknowledged_record.message_id in existing_queued_ids:
+                continue
+            self._offline_outbox.appendleft(unacknowledged_record)
+            self._update_and_publish_delivery_state(
+                message_id=unacknowledged_record.message_id,
+                delivery_state=MessageDeliveryState.QUEUED,
+            )
 
     async def _await_message_delivery(
         self,
@@ -835,21 +1087,11 @@ class LanStreamClient:
         self._outbound_delivery_futures.pop(message_id, None)
         if completed_future.cancelled() or completed_future.exception() is not None:
             return
-
-        updated_message = self._chat_history_store.update_delivery_state(
+        self._inflight_outbound_records.pop(message_id, None)
+        self._update_and_publish_delivery_state(
             message_id=message_id,
             delivery_state=MessageDeliveryState.DELIVERED,
         )
-        if updated_message is not None:
-            self._publish_client_event(
-                "message_delivery",
-                {
-                    "message_id": updated_message.message_id,
-                    "scope": str(updated_message.scope),
-                    "recipient_username": updated_message.recipient_username,
-                    "delivery_state": str(updated_message.delivery_state),
-                },
-            )
 
     def _handle_delivered_data_plane_message(
         self,
@@ -927,6 +1169,7 @@ class LanStreamClient:
         """Clear in-memory Global and Direct Message lists on Session teardown."""
         self._chat_history_store.clear()
         self._outbound_delivery_futures.clear()
+        self._inflight_outbound_records.clear()
 
     def _prepare_control_plane_socket(self) -> socket.socket:
         """Return an explicit non-blocking raw TCP socket for the Control Plane."""
@@ -1090,6 +1333,56 @@ class LanStreamClient:
             local_data_plane_udp_port=local_data_plane_udp_port,
         )
 
+    def _record_server_activity(self) -> None:
+        """Refresh the timestamp of the last authenticated Server packet or frame."""
+        try:
+            self._last_server_activity_monotonic_seconds = asyncio.get_running_loop().time()
+        except RuntimeError:
+            pass
+
+    async def _run_heartbeat_loop(self) -> None:
+        """Send periodic encrypted UDP HEARTBEAT packets and detect Server inactivity timeouts."""
+        event_loop = asyncio.get_running_loop()
+        check_interval_seconds = min(
+            self._heartbeat_interval_seconds,
+            max(0.05, self._inactivity_timeout_seconds / 4.0),
+        )
+        next_heartbeat_monotonic_seconds = (
+            event_loop.time() + self._heartbeat_interval_seconds
+        )
+        while self._is_connected:
+            await asyncio.sleep(check_interval_seconds)
+            if not self._is_connected:
+                break
+            current_monotonic_seconds = event_loop.time()
+            if (
+                current_monotonic_seconds - self._last_server_activity_monotonic_seconds
+                >= self._inactivity_timeout_seconds
+            ):
+                self._disconnect_reason_override = HEARTBEAT_TIMEOUT_DISCONNECT_REASON
+                if self._control_plane_socket is not None:
+                    try:
+                        self._control_plane_socket.close()
+                    except OSError:
+                        pass
+                if (
+                    self._receive_loop_task is not None
+                    and not self._receive_loop_task.done()
+                ):
+                    self._receive_loop_task.cancel()
+                break
+            if (
+                current_monotonic_seconds >= next_heartbeat_monotonic_seconds
+                and self._data_plane_link is not None
+            ):
+                try:
+                    self._data_plane_link.send_heartbeat()
+                except (DataPlanePacketError, ConnectionError, OSError):
+                    pass
+                next_heartbeat_monotonic_seconds = (
+                    current_monotonic_seconds + self._heartbeat_interval_seconds
+                )
+
     async def _run_data_plane_receive_loop(self) -> None:
         """Continuously receive UDP Data Plane packets from the Server and feed DataPlaneSessionLink."""
         event_loop = asyncio.get_running_loop()
@@ -1134,6 +1427,7 @@ class LanStreamClient:
                     raw_frame=raw_frame,
                     session_cipher=session_cipher,
                 )
+                self._record_server_activity()
                 if raw_frame.header.message_type == ControlPlaneMessageType.PRESENCE_UPDATE:
                     raw_online_users = payload_dictionary.get("online_users")
                     if not isinstance(raw_online_users, list):
@@ -1218,7 +1512,8 @@ class LanStreamClient:
                         f"Unexpected Control Plane message {raw_frame.header.message_type.name}."
                     )
         except asyncio.CancelledError:
-            raise
+            if self._disconnect_reason_override != HEARTBEAT_TIMEOUT_DISCONNECT_REASON:
+                raise
         except ProtocolFrameError:
             await self._send_protocol_error_quietly(event_loop, control_plane_socket)
         except (
@@ -1231,19 +1526,54 @@ class LanStreamClient:
             pass
         finally:
             is_unexpected_disconnect = self._is_connected
-            await self._stop_data_plane_runtime()
+            resolved_disconnect_reason = (
+                self._disconnect_reason_override
+                if self._disconnect_reason_override is not None
+                else disconnect_reason
+            )
+            self._disconnect_reason_override = None
+            await self._stop_data_plane_runtime(
+                should_mark_interrupted=is_unexpected_disconnect,
+            )
             self._is_connected = False
             self._reset_session_resources()
-            self._clear_conversation_history()
-            if is_unexpected_disconnect:
+            if is_unexpected_disconnect and self._reconnect_credentials is not None:
+                self._is_server_unreachable = True
+                self._requeue_unacknowledged_outbound_messages()
                 self._publish_client_event(
                     "session_disconnected",
-                    self._build_disconnected_event_payload(disconnect_reason),
+                    self._build_disconnected_event_payload(
+                        resolved_disconnect_reason,
+                        is_server_unreachable=True,
+                    ),
                 )
+            else:
+                self._clear_conversation_history()
+                if is_unexpected_disconnect:
+                    self._publish_client_event(
+                        "session_disconnected",
+                        self._build_disconnected_event_payload(
+                            resolved_disconnect_reason,
+                            is_server_unreachable=False,
+                        ),
+                    )
 
-    async def _stop_data_plane_runtime(self) -> None:
-        """Cancel active File Transfers, UDP receive loop, and DataPlaneSessionLink."""
-        await self._file_transfer_manager.stop_all_transfers()
+    async def _stop_data_plane_runtime(
+        self,
+        *,
+        should_mark_interrupted: bool = False,
+    ) -> None:
+        """Cancel heartbeats, active File Transfers, UDP receive loop, and DataPlaneSessionLink."""
+        if self._heartbeat_loop_task is not None:
+            current_running_task = asyncio.current_task()
+            if self._heartbeat_loop_task is not current_running_task:
+                self._heartbeat_loop_task.cancel()
+                await asyncio.gather(self._heartbeat_loop_task, return_exceptions=True)
+            self._heartbeat_loop_task = None
+        await self._file_transfer_manager.stop_all_transfers(
+            data_plane_link=self._data_plane_link,
+            should_mark_interrupted=should_mark_interrupted,
+        )
         if self._udp_receive_loop_task is not None:
             self._udp_receive_loop_task.cancel()
             await asyncio.gather(self._udp_receive_loop_task, return_exceptions=True)

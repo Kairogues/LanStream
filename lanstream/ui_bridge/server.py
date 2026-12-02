@@ -63,6 +63,8 @@ CLIENT_ERROR_HTTP_STATUS_TABLE: dict[str, int] = {
     str(ControlPlaneErrorCode.USERNAME_ALREADY_ACTIVE): 409,
     str(ControlPlaneErrorCode.INVALID_USERNAME): 400,
     str(ControlPlaneErrorCode.FILE_NOT_FOUND): 404,
+    "ALREADY_CONNECTED": 409,
+    "NO_RECONNECT_SESSION": 409,
     "NOT_CONNECTED": 409,
     "SERVER_DISCOVERY_ERROR": 503,
     "SERVER_UNREACHABLE": 503,
@@ -154,7 +156,16 @@ class UiBridgeClientProtocol(Protocol):
     def is_connected(self) -> bool: ...
 
     @property
+    def is_server_unreachable(self) -> bool: ...
+
+    @property
     def session_snapshot(self) -> UiBridgeSessionSnapshotProtocol | None: ...
+
+    @property
+    def offline_session_snapshot(self) -> UiBridgeSessionSnapshotProtocol | None: ...
+
+    @property
+    def offline_outbox_count(self) -> int: ...
 
     @property
     def online_users(self) -> tuple[OnlineUserPresence, ...]: ...
@@ -177,6 +188,8 @@ class UiBridgeClientProtocol(Protocol):
         username: str,
         password: str,
     ) -> UiBridgeSessionSnapshotProtocol: ...
+
+    async def reconnect(self) -> UiBridgeSessionSnapshotProtocol: ...
 
     def start_global_message(self, body: str) -> UiBridgeChatMessageProtocol: ...
 
@@ -322,18 +335,26 @@ class UiBridgeServer:
         await self.stop()
 
     def build_state_snapshot_dictionary(self) -> dict[str, object]:
-        """Return the current Client Session, presence, chat threads, and defaults."""
+        """Return the current Client Session, offline state, presence, chat threads, and defaults."""
         active_session_snapshot = self._client.session_snapshot
+        offline_session_snapshot = self._client.offline_session_snapshot
         return {
             "is_connected": self._client.is_connected,
             "is_encrypted": bool(
                 active_session_snapshot is not None and active_session_snapshot.is_encrypted
             ),
+            "is_server_unreachable": self._client.is_server_unreachable,
             "session": (
                 active_session_snapshot.to_dictionary()
                 if active_session_snapshot is not None
                 else None
             ),
+            "offline_session": (
+                offline_session_snapshot.to_dictionary()
+                if offline_session_snapshot is not None
+                else None
+            ),
+            "offline_outbox_count": self._client.offline_outbox_count,
             "online_users": [
                 presence_entry.to_dictionary()
                 for presence_entry in self._client.online_users
@@ -592,6 +613,14 @@ class UiBridgeServer:
                 )
             return await self._handle_connect_request(http_request)
 
+        if http_request.path == "/api/reconnect":
+            if http_request.method != "POST":
+                return self._build_method_not_allowed_response(
+                    allowed_method="POST",
+                    route_path="/api/reconnect",
+                )
+            return await self._handle_reconnect_request()
+
         if http_request.path == "/api/disconnect":
             if http_request.method != "POST":
                 return self._build_method_not_allowed_response(
@@ -725,7 +754,42 @@ class UiBridgeServer:
                 "ok": True,
                 "is_connected": True,
                 "is_encrypted": authenticated_session_snapshot.is_encrypted,
+                "is_server_unreachable": False,
                 "session": authenticated_session_snapshot.to_dictionary(),
+            },
+        )
+
+    async def _handle_reconnect_request(self) -> HttpResponse:
+        """Reconnect a disrupted Session, re-authenticating and flushing the Offline Outbox."""
+        async with self._session_transition_lock:
+            if self._client.is_connected:
+                return build_json_http_response(
+                    409,
+                    {
+                        "ok": False,
+                        "error_code": "ALREADY_CONNECTED",
+                        "message": "Client already holds an active Session.",
+                    },
+                )
+            try:
+                reconnected_session_snapshot = await self._client.reconnect()
+            except Exception as reconnect_error:
+                mapped_error_response = self._map_client_exception_to_http_response(
+                    reconnect_error
+                )
+                if mapped_error_response is not None:
+                    return mapped_error_response
+                raise
+
+        return build_json_http_response(
+            200,
+            {
+                "ok": True,
+                "is_connected": True,
+                "is_encrypted": reconnected_session_snapshot.is_encrypted,
+                "is_server_unreachable": False,
+                "offline_outbox_count": self._client.offline_outbox_count,
+                "session": reconnected_session_snapshot.to_dictionary(),
             },
         )
 
@@ -739,7 +803,10 @@ class UiBridgeServer:
                 "ok": True,
                 "is_connected": False,
                 "is_encrypted": False,
+                "is_server_unreachable": False,
                 "session": None,
+                "offline_session": None,
+                "offline_outbox_count": 0,
                 "online_users": [],
                 "global_room_messages": [],
                 "direct_messages": {},
@@ -760,7 +827,7 @@ class UiBridgeServer:
                 },
             )
 
-        if not self._client.is_connected:
+        if not self._client.is_connected and not self._client.is_server_unreachable:
             return build_json_http_response(
                 409,
                 {
@@ -908,6 +975,15 @@ class UiBridgeServer:
                 client_http_socket=client_http_socket,
                 remaining_bytes_count=remaining_body_bytes,
             )
+            if self._client.is_server_unreachable:
+                return build_json_http_response(
+                    503,
+                    {
+                        "ok": False,
+                        "error_code": "SERVER_UNREACHABLE",
+                        "message": "Server unreachable — reconnect before uploading files.",
+                    },
+                )
             return build_json_http_response(
                 409,
                 {
@@ -1053,6 +1129,15 @@ class UiBridgeServer:
             )
 
         if not self._client.is_connected:
+            if self._client.is_server_unreachable:
+                return build_json_http_response(
+                    503,
+                    {
+                        "ok": False,
+                        "error_code": "SERVER_UNREACHABLE",
+                        "message": "Server unreachable — reconnect before downloading files.",
+                    },
+                )
             return build_json_http_response(
                 409,
                 {

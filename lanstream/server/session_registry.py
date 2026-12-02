@@ -29,6 +29,11 @@ class ActiveSession:
     data_plane_udp_port: int
     session_cipher: AesGcmSessionCipher
     data_plane_link: DataPlaneSessionLink | None = field(default=None, repr=False)
+    last_activity_monotonic_seconds: float = 0.0
+    control_plane_handler_task: asyncio.Task[None] | None = field(
+        default=None,
+        repr=False,
+    )
     _next_outbound_download_stream_id: int = field(
         default=FIRST_SERVER_FILE_TRANSFER_STREAM_ID,
         repr=False,
@@ -38,6 +43,10 @@ class ActiveSession:
         default_factory=asyncio.Event,
         repr=False,
     )
+
+    def record_activity(self, current_monotonic_seconds: float) -> None:
+        """Refresh this Session's last observed authenticated Control or Data Plane timestamp."""
+        self.last_activity_monotonic_seconds = current_monotonic_seconds
 
     def allocate_outbound_download_stream_id(self) -> int:
         """Allocate a monotonic odd Stream identifier (`3, 5, 7, ...`) for Server -> Client downloads."""

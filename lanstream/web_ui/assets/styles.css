@@ -901,6 +901,62 @@ body {
   font-weight: 600;
 }
 
+/* Offline Reconnect Banner */
+.offline-reconnect-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 24px;
+  background-color: var(--accent-amber-soft);
+  border-bottom: 1px solid var(--accent-amber-border);
+  color: #78350f;
+}
+
+.offline-reconnect-banner[hidden] {
+  display: none;
+}
+
+.offline-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.offline-banner-title {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: #92400e;
+}
+
+.offline-banner-subtitle {
+  font-size: 0.78rem;
+  color: #78350f;
+}
+
+.reconnect-button {
+  flex-shrink: 0;
+  border: 1px solid #d97706;
+  background-color: #d97706;
+  color: #ffffff;
+  border-radius: var(--radius-sm);
+  padding: 7px 14px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.reconnect-button:hover:not(:disabled) {
+  background-color: #b45309;
+}
+
+.reconnect-button:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
 /* Conversation Message Feed */
 .conversation-feed {
   position: relative;

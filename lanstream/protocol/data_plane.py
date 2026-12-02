@@ -26,10 +26,16 @@ DATA_PLANE_SELECTIVE_ACKNOWLEDGMENT_SIZE_BYTES: int = struct.calcsize(
 DATA_PLANE_ACKNOWLEDGMENT_HEADER_TOTAL_SIZE_BYTES: int = (
     DATA_PLANE_COMMON_HEADER_SIZE_BYTES + DATA_PLANE_SELECTIVE_ACKNOWLEDGMENT_SIZE_BYTES
 )
-HEARTBEAT_TIMESTAMP_PAYLOAD_SIZE_BYTES: int = 8
+HEARTBEAT_TIMESTAMP_STRUCT_FORMAT: str = "!Q"
+HEARTBEAT_TIMESTAMP_PAYLOAD_SIZE_BYTES: int = struct.calcsize(
+    HEARTBEAT_TIMESTAMP_STRUCT_FORMAT
+)
 HEARTBEAT_WIRE_PAYLOAD_SIZE_BYTES: int = (
     HEARTBEAT_TIMESTAMP_PAYLOAD_SIZE_BYTES + AES_GCM_WIRE_OVERHEAD_BYTES
 )
+DEFAULT_HEARTBEAT_INTERVAL_SECONDS: float = 3.0
+DEFAULT_SESSION_INACTIVITY_TIMEOUT_SECONDS: float = 10.0
+MAXIMUM_UINT64_VALUE: int = (1 << 64) - 1
 
 MAXIMUM_DATA_PLANE_PAYLOAD_BYTES: int = 1200
 MAXIMUM_DATA_PLANE_WIRE_PAYLOAD_BYTES: int = (
@@ -331,6 +337,31 @@ class AuthenticatedDataPlanePacket:
     header: DataPlanePacketHeader
     selective_acknowledgment: SelectiveAcknowledgmentExtension | None
     plaintext_bytes: bytes
+
+
+def encode_heartbeat_timestamp_payload(utc_timestamp_milliseconds: int) -> bytes:
+    """Pack an unsigned 64-bit UTC millisecond timestamp (`!Q`) for HEARTBEAT/HEARTBEAT_ACK."""
+    if isinstance(utc_timestamp_milliseconds, bool) or not (
+        0 <= utc_timestamp_milliseconds <= MAXIMUM_UINT64_VALUE
+    ):
+        raise DataPlanePacketError(
+            "Heartbeat timestamp must be an unsigned 64-bit integer, "
+            f"received {utc_timestamp_milliseconds!r}."
+        )
+    return struct.pack(HEARTBEAT_TIMESTAMP_STRUCT_FORMAT, utc_timestamp_milliseconds)
+
+
+def decode_heartbeat_timestamp_payload(raw_payload_bytes: bytes) -> int:
+    """Unpack an 8-byte `!Q` UTC millisecond timestamp from a HEARTBEAT or HEARTBEAT_ACK."""
+    if len(raw_payload_bytes) != HEARTBEAT_TIMESTAMP_PAYLOAD_SIZE_BYTES:
+        raise DataPlanePacketError(
+            f"Heartbeat timestamp payload must be {HEARTBEAT_TIMESTAMP_PAYLOAD_SIZE_BYTES} bytes."
+        )
+    (utc_timestamp_milliseconds,) = struct.unpack(
+        HEARTBEAT_TIMESTAMP_STRUCT_FORMAT,
+        raw_payload_bytes,
+    )
+    return int(utc_timestamp_milliseconds)
 
 
 def encode_encrypted_data_plane_packet(

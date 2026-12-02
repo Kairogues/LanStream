@@ -42,6 +42,9 @@
   const metricSessionIdElement = document.getElementById("metric-session-id");
   const metricLocalUdpElement = document.getElementById("metric-local-udp");
   const metricOnlineCountElement = document.getElementById("metric-online-count");
+  const offlineReconnectBannerElement = document.getElementById("offline-reconnect-banner");
+  const offlineOutboxSummaryElement = document.getElementById("offline-outbox-summary");
+  const reconnectButtonElement = document.getElementById("reconnect-button");
 
   const conversationFeedElement = document.getElementById("conversation-feed");
   const fileDropOverlayElement = document.getElementById("file-drop-overlay");
@@ -63,7 +66,7 @@
   ];
 
   const DELIVERY_STATE_LABELS = {
-    queued: "Queued",
+    queued: "Queued — waiting for server",
     sending: "Sending",
     delivered: "Delivered",
   };
@@ -77,7 +80,10 @@
   const workspaceState = {
     isConnected: false,
     isEncrypted: false,
+    isServerUnreachable: false,
     session: null,
+    offlineSession: null,
+    offlineOutboxCount: 0,
     onlineUsers: [],
     globalRoomMessages: [],
     directMessagesByUsername: {},
@@ -95,8 +101,18 @@
     hasPrefilledServerAddress: false,
     isDiscoveringServers: false,
     isUploadingFile: false,
+    isReconnecting: false,
     dragEnterDepthCount: 0,
   };
+
+  function getActiveOrOfflineSession() {
+    return workspaceState.session || workspaceState.offlineSession || null;
+  }
+
+  function getActiveOrOfflineUsername() {
+    const activeSessionContext = getActiveOrOfflineSession();
+    return activeSessionContext ? activeSessionContext.username : null;
+  }
 
   function computeUserInitials(username) {
     const trimmedName = String(username || "").trim();
@@ -326,7 +342,7 @@
     if (!otherUsername) {
       return;
     }
-    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    const activeUsername = getActiveOrOfflineUsername();
     if (otherUsername === activeUsername) {
       return;
     }
@@ -380,7 +396,7 @@
   }
 
   function resolveOtherUsernameForDirectMessage(messageObject) {
-    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    const activeUsername = getActiveOrOfflineUsername();
     if (messageObject.sender_username === activeUsername) {
       return messageObject.recipient_username || null;
     }
@@ -744,7 +760,7 @@
   function populateFileCardInnerContent(cardContainerElement, fileCardRecord) {
     cardContainerElement.textContent = "";
 
-    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    const activeUsername = getActiveOrOfflineUsername();
     const isSelfSender = fileCardRecord.sender_username === activeUsername;
     const transferState = String(fileCardRecord.transfer_state || "available");
     const totalBytes = Math.max(0, Number(fileCardRecord.file_size_bytes) || 0);
@@ -903,11 +919,15 @@
       browserSaveLinkElement.download = String(fileCardRecord.filename || "download");
       browserSaveLinkElement.textContent = "Save Verified File";
       actionsRowElement.appendChild(browserSaveLinkElement);
-    } else if (transferState !== "uploading") {
+    } else if (
+      transferState !== "uploading" &&
+      !(transferState === "interrupted" && fileCardRecord.transfer_direction === "upload")
+    ) {
       const downloadButtonElement = document.createElement("button");
       downloadButtonElement.type = "button";
       downloadButtonElement.className = "file-card-download-button";
-      downloadButtonElement.disabled = transferState === "downloading";
+      downloadButtonElement.disabled =
+        transferState === "downloading" || !workspaceState.isConnected;
       downloadButtonElement.textContent =
         transferState === "downloading" ? "Downloading..." : "Download";
       downloadButtonElement.addEventListener("click", async () => {
@@ -920,7 +940,7 @@
   }
 
   function buildFileCardRowElement(fileCardRecord) {
-    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    const activeUsername = getActiveOrOfflineUsername();
     const isSelfSender = fileCardRecord.sender_username === activeUsername;
     const rowElement = document.createElement("article");
     rowElement.className = isSelfSender ? "message-row message-row-self" : "message-row";
@@ -967,7 +987,7 @@
   }
 
   function renderConversationMessages(shouldScrollToBottom) {
-    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    const activeUsername = getActiveOrOfflineUsername();
     const activeMessages =
       workspaceState.activeThread.scope === "direct" &&
       workspaceState.activeThread.otherUsername
@@ -1097,33 +1117,62 @@
     }
   }
 
+  function renderOfflineReconnectBanner() {
+    if (!workspaceState.isServerUnreachable) {
+      offlineReconnectBannerElement.hidden = true;
+      attachFileButtonElement.disabled =
+        workspaceState.isUploadingFile || !workspaceState.isConnected;
+      return;
+    }
+    offlineReconnectBannerElement.hidden = false;
+    attachFileButtonElement.disabled = true;
+    const queuedCount = workspaceState.offlineOutboxCount;
+    if (queuedCount > 0) {
+      const messageNoun = queuedCount === 1 ? "message" : "messages";
+      offlineOutboxSummaryElement.textContent =
+        `File uploads are disabled while offline. ${queuedCount} ${messageNoun} queued in Offline Outbox.`;
+    } else {
+      offlineOutboxSummaryElement.textContent =
+        "File uploads are disabled while offline. Text messages will queue in the Offline Outbox.";
+    }
+    reconnectButtonElement.disabled = workspaceState.isReconnecting;
+    reconnectButtonElement.textContent = workspaceState.isReconnecting
+      ? "Reconnecting..."
+      : "Reconnect";
+  }
+
   function renderWorkspaceView() {
-    if (!workspaceState.isConnected || !workspaceState.session) {
+    const displayedSession = getActiveOrOfflineSession();
+    if ((!workspaceState.isConnected && !workspaceState.isServerUnreachable) || !displayedSession) {
       workspaceViewElement.hidden = true;
       authViewElement.hidden = false;
       return;
     }
 
-    const activeSession = workspaceState.session;
     authViewElement.hidden = true;
     workspaceViewElement.hidden = false;
 
-    sessionFingerprintElement.textContent = activeSession.session_key_fingerprint || "----";
-    currentUserAvatarElement.textContent = computeUserInitials(activeSession.username);
-    currentUserNameElement.textContent = activeSession.username;
-    currentUserStatusPillElement.textContent =
-      activeSession.registration_status === "registered" ? "Registered" : "Signed In";
+    sessionFingerprintElement.textContent = displayedSession.session_key_fingerprint || "----";
+    currentUserAvatarElement.textContent = computeUserInitials(displayedSession.username);
+    currentUserNameElement.textContent = displayedSession.username;
+    if (workspaceState.isServerUnreachable) {
+      currentUserStatusPillElement.textContent = "Offline";
+    } else {
+      currentUserStatusPillElement.textContent =
+        displayedSession.registration_status === "registered" ? "Registered" : "Signed In";
+    }
     currentUserEndpointElement.textContent =
-      `${activeSession.local_ip_address} · UDP ${activeSession.local_data_plane_udp_port}`;
+      `${displayedSession.local_ip_address} · UDP ${displayedSession.local_data_plane_udp_port}`;
 
     connectedServerEndpointElement.textContent =
-      `${activeSession.server_host}:${activeSession.server_control_plane_port}`;
-    controlPlanePortElement.textContent = `TCP ${activeSession.server_control_plane_port}`;
-    serverUdpPortElement.textContent = `UDP ${activeSession.server_data_plane_udp_port}`;
-    metricSessionIdElement.textContent = `#${activeSession.session_id}`;
+      `${displayedSession.server_host}:${displayedSession.server_control_plane_port}`;
+    controlPlanePortElement.textContent = `TCP ${displayedSession.server_control_plane_port}`;
+    serverUdpPortElement.textContent = `UDP ${displayedSession.server_data_plane_udp_port}`;
+    metricSessionIdElement.textContent = `#${displayedSession.session_id}`;
     metricLocalUdpElement.textContent =
-      `${activeSession.local_ip_address}:${activeSession.local_data_plane_udp_port}`;
+      `${displayedSession.local_ip_address}:${displayedSession.local_data_plane_udp_port}`;
 
+    renderOfflineReconnectBanner();
     renderActiveThreadHeaderAndComposer();
     renderThreadNavigation();
     renderOnlineUsersList();
@@ -1137,9 +1186,15 @@
     prefillServerAddressFromDefaults(snapshotPayload.defaults);
     workspaceState.isConnected = Boolean(snapshotPayload.is_connected);
     workspaceState.isEncrypted = Boolean(snapshotPayload.is_encrypted);
+    workspaceState.isServerUnreachable = Boolean(snapshotPayload.is_server_unreachable);
     workspaceState.session = snapshotPayload.session || null;
-    if (!workspaceState.isConnected) {
+    workspaceState.offlineSession = snapshotPayload.offline_session || null;
+    if (typeof snapshotPayload.offline_outbox_count === "number") {
+      workspaceState.offlineOutboxCount = snapshotPayload.offline_outbox_count;
+    }
+    if (!workspaceState.isConnected && !workspaceState.isServerUnreachable) {
       workspaceState.onlineUsers = [];
+      workspaceState.offlineOutboxCount = 0;
       resetChatWorkspaceState();
       renderWorkspaceView();
       return;
@@ -1159,7 +1214,7 @@
     if (!messageObject || typeof messageObject !== "object") {
       return;
     }
-    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    const activeUsername = getActiveOrOfflineUsername();
     const isIncomingFromOtherUser = messageObject.sender_username !== activeUsername;
 
     if (messageObject.scope === "direct") {
@@ -1209,22 +1264,25 @@
     if (!deliveryPayload || !deliveryPayload.message_id) {
       return;
     }
-    const updatedState = deliveryPayload.delivery_state || "delivered";
+    if (typeof deliveryPayload.offline_outbox_count === "number") {
+      workspaceState.offlineOutboxCount = deliveryPayload.offline_outbox_count;
+      renderOfflineReconnectBanner();
+    }
+    const updatedState = String(deliveryPayload.delivery_state || "delivered").toLowerCase();
+    const shouldAllowRollbackToQueued = updatedState === "queued";
     workspaceState.globalRoomMessages.forEach((messageRecord) => {
       if (messageRecord.message_id === deliveryPayload.message_id) {
-        messageRecord.delivery_state = selectMonotonicDeliveryState(
-          messageRecord.delivery_state,
-          updatedState
-        );
+        messageRecord.delivery_state = shouldAllowRollbackToQueued
+          ? "queued"
+          : selectMonotonicDeliveryState(messageRecord.delivery_state, updatedState);
       }
     });
     Object.values(workspaceState.directMessagesByUsername).forEach((threadMessages) => {
       threadMessages.forEach((messageRecord) => {
         if (messageRecord.message_id === deliveryPayload.message_id) {
-          messageRecord.delivery_state = selectMonotonicDeliveryState(
-            messageRecord.delivery_state,
-            updatedState
-          );
+          messageRecord.delivery_state = shouldAllowRollbackToQueued
+            ? "queued"
+            : selectMonotonicDeliveryState(messageRecord.delivery_state, updatedState);
         }
       });
     });
@@ -1254,10 +1312,18 @@
       const connectedPayload = JSON.parse(streamEvent.data);
       showAuthErrorMessage("");
       showAuthNoticeMessage("");
-      resetChatWorkspaceState();
+      showComposerErrorMessage("");
+      if (!connectedPayload.is_resumed_session) {
+        resetChatWorkspaceState();
+      }
       workspaceState.isConnected = Boolean(connectedPayload.is_connected);
       workspaceState.isEncrypted = Boolean(connectedPayload.is_encrypted);
+      workspaceState.isServerUnreachable = false;
       workspaceState.session = connectedPayload.session || null;
+      workspaceState.offlineSession = null;
+      if (typeof connectedPayload.offline_outbox_count === "number") {
+        workspaceState.offlineOutboxCount = connectedPayload.offline_outbox_count;
+      }
       renderWorkspaceView();
     });
 
@@ -1294,6 +1360,10 @@
 
     eventSource.addEventListener("chat_message", (streamEvent) => {
       const chatPayload = JSON.parse(streamEvent.data);
+      if (typeof chatPayload.offline_outbox_count === "number") {
+        workspaceState.offlineOutboxCount = chatPayload.offline_outbox_count;
+        renderOfflineReconnectBanner();
+      }
       handleLiveChatMessage(chatPayload.message);
     });
 
@@ -1309,6 +1379,50 @@
       workspaceState.isEncrypted = false;
       workspaceState.session = null;
       workspaceState.onlineUsers = [];
+
+      if (disconnectedPayload.is_server_unreachable) {
+        workspaceState.isServerUnreachable = true;
+        workspaceState.offlineSession =
+          disconnectedPayload.offline_session || workspaceState.offlineSession;
+        if (typeof disconnectedPayload.offline_outbox_count === "number") {
+          workspaceState.offlineOutboxCount = disconnectedPayload.offline_outbox_count;
+        }
+        if (Array.isArray(disconnectedPayload.global_room_messages)) {
+          disconnectedPayload.global_room_messages.forEach((disconnectedMessage) => {
+            if (disconnectedMessage && disconnectedMessage.delivery_state === "queued") {
+              handleMessageDeliveryUpdate({
+                message_id: disconnectedMessage.message_id,
+                delivery_state: "queued",
+              });
+            }
+          });
+        }
+        if (
+          disconnectedPayload.direct_messages &&
+          typeof disconnectedPayload.direct_messages === "object"
+        ) {
+          Object.values(disconnectedPayload.direct_messages).forEach((threadMessages) => {
+            if (!Array.isArray(threadMessages)) {
+              return;
+            }
+            threadMessages.forEach((disconnectedMessage) => {
+              if (disconnectedMessage && disconnectedMessage.delivery_state === "queued") {
+                handleMessageDeliveryUpdate({
+                  message_id: disconnectedMessage.message_id,
+                  delivery_state: "queued",
+                });
+              }
+            });
+          });
+        }
+        applyFileCardsHistory(disconnectedPayload.file_cards);
+        renderWorkspaceView();
+        return;
+      }
+
+      workspaceState.isServerUnreachable = false;
+      workspaceState.offlineSession = null;
+      workspaceState.offlineOutboxCount = 0;
       resetChatWorkspaceState();
       passwordInputElement.value = "";
       renderWorkspaceView();
@@ -1395,7 +1509,7 @@
       showComposerErrorMessage("Local UI Bridge is unreachable during file upload.");
     } finally {
       workspaceState.isUploadingFile = false;
-      attachFileButtonElement.disabled = false;
+      renderOfflineReconnectBanner();
       fileUploadInputElement.value = "";
     }
   }
@@ -1404,7 +1518,7 @@
     if (!fileCardObject || typeof fileCardObject !== "object") {
       return;
     }
-    const activeUsername = workspaceState.session ? workspaceState.session.username : null;
+    const activeUsername = getActiveOrOfflineUsername();
     const isIncomingFromOtherUser = fileCardObject.sender_username !== activeUsername;
     const isNewlyAdded = upsertFileCardRecord(fileCardObject);
 
@@ -1485,8 +1599,48 @@
     selectConversationThread("global", null);
   });
 
+  async function attemptReconnectSession() {
+    if (workspaceState.isReconnecting || workspaceState.isConnected) {
+      return;
+    }
+    workspaceState.isReconnecting = true;
+    showComposerErrorMessage("");
+    renderOfflineReconnectBanner();
+
+    try {
+      const reconnectResponse = await fetch("/api/reconnect", {
+        method: "POST",
+      });
+      const responsePayload = await reconnectResponse.json();
+      if (!reconnectResponse.ok || !responsePayload.ok) {
+        showComposerErrorMessage(
+          responsePayload.message || "Server is still unreachable. Try again shortly."
+        );
+        return;
+      }
+      workspaceState.isConnected = Boolean(responsePayload.is_connected);
+      workspaceState.isEncrypted = Boolean(responsePayload.is_encrypted);
+      workspaceState.isServerUnreachable = false;
+      workspaceState.session = responsePayload.session || null;
+      workspaceState.offlineSession = null;
+      if (typeof responsePayload.offline_outbox_count === "number") {
+        workspaceState.offlineOutboxCount = responsePayload.offline_outbox_count;
+      }
+      renderWorkspaceView();
+    } catch (_reconnectError) {
+      showComposerErrorMessage("Local UI Bridge is unreachable.");
+    } finally {
+      workspaceState.isReconnecting = false;
+      renderOfflineReconnectBanner();
+    }
+  }
+
+  reconnectButtonElement.addEventListener("click", async () => {
+    await attemptReconnectSession();
+  });
+
   attachFileButtonElement.addEventListener("click", () => {
-    if (!workspaceState.isUploadingFile) {
+    if (!workspaceState.isUploadingFile && workspaceState.isConnected) {
       fileUploadInputElement.click();
     }
   });

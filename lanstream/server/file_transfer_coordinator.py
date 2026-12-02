@@ -55,6 +55,15 @@ class _ActiveInboundUploadState:
     temporary_part_file_path: Path | None = None
 
 
+@dataclass
+class _ActiveOutboundDownloadState:
+    """Per-Stream state for an in-flight Server -> Client download."""
+
+    recipient_session: ActiveSession
+    stream_id: int
+    worker_task: asyncio.Task[None]
+
+
 class ServerFileTransferCoordinator:
     """Coordinates 1-to-1 Client->Server `.part` uploads and Server->Client downloads."""
 
@@ -69,9 +78,9 @@ class ServerFileTransferCoordinator:
         self._on_file_card_committed: FileCardCommittedCallback = on_file_card_committed
         self._active_uploads: dict[tuple[int, int], _ActiveInboundUploadState] = {}
         self._completed_or_aborted_upload_streams: set[tuple[int, int]] = set()
-        self._outbound_download_tasks_by_stream: dict[
+        self._outbound_downloads_by_stream: dict[
             tuple[int, int],
-            asyncio.Task[None],
+            _ActiveOutboundDownloadState,
         ] = {}
 
     def handle_inbound_file_segment(
@@ -128,12 +137,12 @@ class ServerFileTransferCoordinator:
             return
 
         if stream_id >= FIRST_SERVER_FILE_TRANSFER_STREAM_ID and stream_id % 2 == 1:
-            download_task = self._outbound_download_tasks_by_stream.pop(
+            download_state = self._outbound_downloads_by_stream.pop(
                 stream_key,
                 None,
             )
-            if download_task is not None:
-                download_task.cancel()
+            if download_state is not None:
+                download_state.worker_task.cancel()
 
     async def handle_download_request(
         self,
@@ -203,15 +212,19 @@ class ServerFileTransferCoordinator:
                 total_chunk_count=total_chunk_count,
             )
         )
-        self._outbound_download_tasks_by_stream[stream_key] = download_task
+        self._outbound_downloads_by_stream[stream_key] = _ActiveOutboundDownloadState(
+            recipient_session=requesting_session,
+            stream_id=allocated_stream_id,
+            worker_task=download_task,
+        )
         download_task.add_done_callback(
             lambda _finished_task, tracked_key=stream_key: (
-                self._outbound_download_tasks_by_stream.pop(tracked_key, None)
+                self._outbound_downloads_by_stream.pop(tracked_key, None)
             )
         )
 
     async def abort_session_transfers(self, session_id: int) -> None:
-        """Cancel all active inbound uploads and outbound downloads owned by session_id."""
+        """Send STREAM_RESET and cancel all active uploads and downloads owned by session_id."""
         matching_upload_keys = [
             upload_key
             for upload_key in self._active_uploads
@@ -221,23 +234,34 @@ class ServerFileTransferCoordinator:
         for upload_key in matching_upload_keys:
             self._completed_or_aborted_upload_streams.add(upload_key)
             upload_state = self._active_uploads.pop(upload_key, None)
-            if upload_state is not None and upload_state.worker_task is not None:
-                upload_state.worker_task.cancel()
-                tasks_to_await.append(upload_state.worker_task)
+            if upload_state is not None:
+                self._send_reset_quietly(
+                    upload_state.source_session,
+                    upload_state.stream_id,
+                    "session_disconnected",
+                )
+                if upload_state.worker_task is not None:
+                    upload_state.worker_task.cancel()
+                    tasks_to_await.append(upload_state.worker_task)
 
         matching_download_keys = [
             download_key
-            for download_key in self._outbound_download_tasks_by_stream
+            for download_key in self._outbound_downloads_by_stream
             if download_key[0] == session_id
         ]
         for download_key in matching_download_keys:
-            download_task = self._outbound_download_tasks_by_stream.pop(
+            download_state = self._outbound_downloads_by_stream.pop(
                 download_key,
                 None,
             )
-            if download_task is not None:
-                download_task.cancel()
-                tasks_to_await.append(download_task)
+            if download_state is not None:
+                self._send_reset_quietly(
+                    download_state.recipient_session,
+                    download_state.stream_id,
+                    "session_disconnected",
+                )
+                download_state.worker_task.cancel()
+                tasks_to_await.append(download_state.worker_task)
 
         if tasks_to_await:
             await asyncio.gather(*tasks_to_await, return_exceptions=True)
@@ -249,18 +273,28 @@ class ServerFileTransferCoordinator:
         }
 
     async def stop_all(self) -> None:
-        """Cancel and clean up every active File Transfer across all Sessions during Server shutdown."""
+        """Send STREAM_RESET, cancel, and clean up every active File Transfer on shutdown."""
         all_tasks: list[asyncio.Task[None]] = []
         for upload_state in self._active_uploads.values():
+            self._send_reset_quietly(
+                upload_state.source_session,
+                upload_state.stream_id,
+                "server_shutdown",
+            )
             if upload_state.worker_task is not None:
                 upload_state.worker_task.cancel()
                 all_tasks.append(upload_state.worker_task)
         self._active_uploads.clear()
 
-        for download_task in self._outbound_download_tasks_by_stream.values():
-            download_task.cancel()
-            all_tasks.append(download_task)
-        self._outbound_download_tasks_by_stream.clear()
+        for download_state in self._outbound_downloads_by_stream.values():
+            self._send_reset_quietly(
+                download_state.recipient_session,
+                download_state.stream_id,
+                "server_shutdown",
+            )
+            download_state.worker_task.cancel()
+            all_tasks.append(download_state.worker_task)
+        self._outbound_downloads_by_stream.clear()
         self._completed_or_aborted_upload_streams.clear()
 
         if all_tasks:

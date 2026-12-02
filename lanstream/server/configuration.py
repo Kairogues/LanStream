@@ -10,6 +10,7 @@ from lanstream.protocol import (
     DEFAULT_DATA_PLANE_PORT,
     DEFAULT_SERVER_DISCOVERY_PORT,
     DEFAULT_SERVER_DISPLAY_NAME,
+    DEFAULT_SESSION_INACTIVITY_TIMEOUT_SECONDS,
 )
 
 DEFAULT_SERVER_BIND_ADDRESS: str = "0.0.0.0"
@@ -31,3 +32,11 @@ class ServerConfiguration:
     maximum_history_messages_per_thread_count: int = (
         DEFAULT_MAXIMUM_HISTORY_MESSAGES_PER_THREAD_COUNT
     )
+    session_inactivity_timeout_seconds: float = (
+        DEFAULT_SESSION_INACTIVITY_TIMEOUT_SECONDS
+    )
+
+    def __post_init__(self) -> None:
+        """Validate numeric timeout and retention bounds on startup configuration."""
+        if self.session_inactivity_timeout_seconds <= 0:
+            raise ValueError("session_inactivity_timeout_seconds must be > 0.")

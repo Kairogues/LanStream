@@ -209,6 +209,16 @@
           </div>
         </header>
 
+        <div id="offline-reconnect-banner" class="offline-reconnect-banner" role="alert" hidden>
+          <div class="offline-banner-copy">
+            <span class="offline-banner-title">Server unreachable — Reconnect</span>
+            <span id="offline-outbox-summary" class="offline-banner-subtitle">
+              File uploads are disabled while offline. Text messages will queue in the Offline Outbox.
+            </span>
+          </div>
+          <button id="reconnect-button" type="button" class="reconnect-button">Reconnect</button>
+        </div>
+
         <section id="conversation-feed" class="conversation-feed" aria-label="Conversation Messages">
           <div id="file-drop-overlay" class="file-drop-overlay" hidden>
             <div class="file-drop-card">

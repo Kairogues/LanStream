@@ -126,6 +126,10 @@ class LanStreamServer:
     ) -> None:
         """Initialize the LanStream Server with optional raw socket dependency injection."""
         self._server_configuration: ServerConfiguration = server_configuration
+        self._inactivity_sweep_interval_seconds: float = min(
+            1.0,
+            max(0.05, server_configuration.session_inactivity_timeout_seconds / 4.0),
+        )
         self._injected_listener_socket: socket.socket | None = control_plane_listener_socket
         self._injected_data_plane_udp_socket: socket.socket | None = data_plane_udp_socket
         self._injected_server_discovery_udp_socket: socket.socket | None = (
@@ -164,6 +168,7 @@ class LanStreamServer:
         self._data_plane_receive_loop_task: asyncio.Task[None] | None = None
         self._server_discovery_receive_loop_task: asyncio.Task[None] | None = None
         self._chat_routing_worker_task: asyncio.Task[None] | None = None
+        self._session_inactivity_sweep_task: asyncio.Task[None] | None = None
         self._client_handler_tasks: set[asyncio.Task[None]] = set()
         self._connected_client_sockets: set[socket.socket] = set()
         self._is_running: bool = False
@@ -308,6 +313,9 @@ class LanStreamServer:
         self._chat_routing_worker_task = event_loop.create_task(
             self._run_chat_routing_worker()
         )
+        self._session_inactivity_sweep_task = event_loop.create_task(
+            self._run_session_inactivity_sweep_loop()
+        )
 
     async def stop(self) -> None:
         """Stop accepting connections, flush acknowledged chat history, and close raw sockets."""
@@ -315,6 +323,14 @@ class LanStreamServer:
             return
         self._is_stopping = True
         self._is_running = False
+
+        if self._session_inactivity_sweep_task is not None:
+            self._session_inactivity_sweep_task.cancel()
+            await asyncio.gather(
+                self._session_inactivity_sweep_task,
+                return_exceptions=True,
+            )
+            self._session_inactivity_sweep_task = None
 
         if self._accept_loop_task is not None:
             self._accept_loop_task.cancel()
@@ -397,6 +413,29 @@ class LanStreamServer:
         ):
             self._close_socket_quietly(self._server_discovery_udp_socket)
         self._server_discovery_udp_socket = None
+
+    async def _run_session_inactivity_sweep_loop(self) -> None:
+        """Evict any active Session with complete inactivity beyond the configured timeout."""
+        event_loop = asyncio.get_running_loop()
+        timeout_seconds = self._server_configuration.session_inactivity_timeout_seconds
+        while self._is_running:
+            await asyncio.sleep(self._inactivity_sweep_interval_seconds)
+            if not self._is_running:
+                break
+            current_monotonic_seconds = event_loop.time()
+            for candidate_session in self._session_registry.list_active_sessions():
+                inactivity_duration_seconds = (
+                    current_monotonic_seconds
+                    - candidate_session.last_activity_monotonic_seconds
+                )
+                if inactivity_duration_seconds < timeout_seconds:
+                    continue
+                self._close_socket_quietly(candidate_session.control_plane_socket)
+                if (
+                    candidate_session.control_plane_handler_task is not None
+                    and not candidate_session.control_plane_handler_task.done()
+                ):
+                    candidate_session.control_plane_handler_task.cancel()
 
     async def _run_accept_loop(self) -> None:
         """Continuously accept raw TCP Client connections via loop.sock_accept."""
@@ -670,6 +709,7 @@ class LanStreamServer:
                     raw_frame=raw_frame,
                     session_cipher=session_cipher,
                 )
+                active_session.record_activity(pending_channel.event_loop.time())
                 if raw_frame.header.message_type == ControlPlaneMessageType.DISCONNECT:
                     validate_disconnect_payload(decoded_payload)
                     break
@@ -828,6 +868,8 @@ class LanStreamServer:
                 data_plane_udp_port=validated_udp_port,
                 session_cipher=session_cipher,
             )
+            active_session.record_activity(pending_channel.event_loop.time())
+            active_session.control_plane_handler_task = asyncio.current_task()
 
         session_data_plane_link = DataPlaneSessionLink(
             session_id=active_session.session_id,
@@ -858,6 +900,11 @@ class LanStreamServer:
                         reset_stream_id,
                         reset_record,
                     )
+                )
+            ),
+            on_authenticated_activity=(
+                lambda bound_session=active_session, event_loop=pending_channel.event_loop: (
+                    bound_session.record_activity(event_loop.time())
                 )
             ),
         )
