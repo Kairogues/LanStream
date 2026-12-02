@@ -20,6 +20,11 @@ from lanstream.client.file_transfer_manager import (
     ClientFileTransferManager,
     CompletedFileDownload,
 )
+from lanstream.client.network_telemetry import (
+    SESSION_CIPHER_SUITE_LABEL,
+    ClientNetworkTelemetrySnapshot,
+    NetworkStreamTelemetryEntry,
+)
 from lanstream.client.server_discovery import (
     DEFAULT_SERVER_DISCOVERY_TIMEOUT_SECONDS,
     DiscoveredServerEndpoint,
@@ -64,7 +69,9 @@ from lanstream.security import (
     EphemeralX25519Handshake,
 )
 from lanstream.transport import (
+    INITIAL_RETRANSMISSION_TIMEOUT_SECONDS,
     DataPlaneSessionLink,
+    DataPlaneStreamTelemetrySnapshot,
     DeliveredFileStreamSegment,
     DeliveredStreamMessage,
     disable_windows_udp_connection_reset,
@@ -75,6 +82,8 @@ CLIENT_UDP_RECEIVE_BUFFER_BYTES: int = 65_535
 DEFAULT_CONNECT_TIMEOUT_SECONDS: float = 5.0
 DEFAULT_MESSAGE_DELIVERY_TIMEOUT_SECONDS: float = 5.0
 DEFAULT_FILE_TRANSFER_TIMEOUT_SECONDS: float = 30.0
+DEFAULT_TELEMETRY_PUBLISH_INTERVAL_SECONDS: float = 0.5
+MINIMUM_EVENT_DRIVEN_TELEMETRY_INTERVAL_SECONDS: float = 0.05
 DEFAULT_CLIENT_DOWNLOAD_DIRECTORY: Path = Path("downloads")
 HEARTBEAT_TIMEOUT_DISCONNECT_REASON: str = "heartbeat_timeout"
 
@@ -182,12 +191,15 @@ class LanStreamClient:
         download_directory: Path = DEFAULT_CLIENT_DOWNLOAD_DIRECTORY,
         heartbeat_interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
         inactivity_timeout_seconds: float = DEFAULT_SESSION_INACTIVITY_TIMEOUT_SECONDS,
+        telemetry_publish_interval_seconds: float = DEFAULT_TELEMETRY_PUBLISH_INTERVAL_SECONDS,
     ) -> None:
         """Initialize a Client with optional raw TCP/UDP socket dependency injection."""
         if heartbeat_interval_seconds <= 0:
             raise ValueError("heartbeat_interval_seconds must be > 0.")
         if inactivity_timeout_seconds <= 0:
             raise ValueError("inactivity_timeout_seconds must be > 0.")
+        if telemetry_publish_interval_seconds <= 0:
+            raise ValueError("telemetry_publish_interval_seconds must be > 0.")
         self._injected_control_plane_socket: socket.socket | None = control_plane_socket
         self._injected_data_plane_udp_socket: socket.socket | None = data_plane_udp_socket
         self._should_close_control_plane_socket: bool = control_plane_socket is None
@@ -199,6 +211,7 @@ class LanStreamClient:
         self._download_directory: Path = download_directory
         self._heartbeat_interval_seconds: float = heartbeat_interval_seconds
         self._inactivity_timeout_seconds: float = inactivity_timeout_seconds
+        self._telemetry_publish_interval_seconds: float = telemetry_publish_interval_seconds
 
         self._control_plane_socket: socket.socket | None = None
         self._data_plane_udp_socket: socket.socket | None = None
@@ -212,6 +225,7 @@ class LanStreamClient:
                 history_store=self._chat_history_store,
                 publish_event=self._publish_client_event,
                 download_directory=download_directory,
+                on_active_streams_changed=self._handle_active_streams_changed,
             )
         )
         self._outbound_delivery_futures: dict[str, asyncio.Future[None]] = {}
@@ -224,6 +238,10 @@ class LanStreamClient:
         self._receive_loop_task: asyncio.Task[None] | None = None
         self._udp_receive_loop_task: asyncio.Task[None] | None = None
         self._heartbeat_loop_task: asyncio.Task[None] | None = None
+        self._telemetry_publish_loop_task: asyncio.Task[None] | None = None
+        self._last_telemetry_publish_monotonic_seconds: float = 0.0
+        self._last_published_retransmission_count: int = 0
+        self._has_published_round_trip_time_sample: bool = False
         self._last_server_activity_monotonic_seconds: float = 0.0
         self._disconnect_reason_override: str | None = None
         self._presence_queues: set[asyncio.Queue[tuple[OnlineUserPresence, ...]]] = set()
@@ -303,6 +321,280 @@ class LanStreamClient:
     def get_verified_download_file(self, file_id: str) -> tuple[str, Path] | None:
         """Return `(filename, verified_file_path)` when file_id has been downloaded and verified."""
         return self._file_transfer_manager.get_verified_download_file(file_id)
+
+    @staticmethod
+    def _build_stream_telemetry_entry(
+        *,
+        stream_id: int,
+        stream_kind: str,
+        label: str,
+        state: str,
+        stream_metrics: DataPlaneStreamTelemetrySnapshot | None,
+        file_id: str | None = None,
+        progress_percentage: float | None = None,
+    ) -> NetworkStreamTelemetryEntry:
+        """Assemble a NetworkStreamTelemetryEntry from optional per-Stream link counters."""
+        return NetworkStreamTelemetryEntry(
+            stream_id=stream_id,
+            stream_kind=stream_kind,
+            label=label,
+            state=state,
+            in_flight_packet_count=(
+                stream_metrics.in_flight_packet_count if stream_metrics is not None else 0
+            ),
+            queued_unsent_packet_count=(
+                stream_metrics.queued_unsent_packet_count
+                if stream_metrics is not None
+                else 0
+            ),
+            highest_acknowledged_sequence_number=(
+                stream_metrics.highest_acknowledged_sequence_number
+                if stream_metrics is not None
+                else 0
+            ),
+            cumulative_received_sequence_number=(
+                stream_metrics.cumulative_received_sequence_number
+                if stream_metrics is not None
+                else 0
+            ),
+            out_of_order_buffered_packet_count=(
+                stream_metrics.out_of_order_buffered_packet_count
+                if stream_metrics is not None
+                else 0
+            ),
+            file_id=file_id,
+            progress_percentage=progress_percentage,
+        )
+
+    @staticmethod
+    def _build_inactive_network_telemetry_snapshot(
+        *,
+        control_plane_state: str,
+        captured_at_iso: str,
+        offline_snapshot: ClientSessionSnapshot | None = None,
+        offline_outbox_count: int = 0,
+    ) -> ClientNetworkTelemetrySnapshot:
+        """Construct a zeroed Network Inspector snapshot for offline or disconnected states."""
+        return ClientNetworkTelemetrySnapshot(
+            control_plane_state=control_plane_state,
+            is_encrypted=False,
+            cipher_suite=None,
+            session_key_fingerprint=(
+                offline_snapshot.session_key_fingerprint
+                if offline_snapshot is not None
+                else None
+            ),
+            session_id=(
+                offline_snapshot.session_id if offline_snapshot is not None else None
+            ),
+            server_control_plane_endpoint=(
+                f"{offline_snapshot.server_host}:"
+                f"{offline_snapshot.server_control_plane_port}"
+                if offline_snapshot is not None
+                else None
+            ),
+            local_control_plane_endpoint=None,
+            local_data_plane_udp_endpoint=None,
+            server_data_plane_udp_endpoint=(
+                f"{offline_snapshot.server_host}:"
+                f"{offline_snapshot.server_data_plane_udp_port}"
+                if offline_snapshot is not None
+                else None
+            ),
+            congestion_window_packets=0.0,
+            available_window_packet_count=0,
+            slow_start_threshold_packets=0.0,
+            congestion_phase="idle",
+            in_flight_packet_count=0,
+            smoothed_round_trip_time_milliseconds=None,
+            retransmission_timeout_milliseconds=(
+                INITIAL_RETRANSMISSION_TIMEOUT_SECONDS * 1000.0
+            ),
+            sack_fast_retransmission_count=0,
+            timeout_retransmission_count=0,
+            total_retransmission_count=0,
+            heartbeats_sent_count=0,
+            heartbeats_acknowledged_count=0,
+            offline_outbox_count=offline_outbox_count,
+            active_streams=(),
+            captured_at_iso=captured_at_iso,
+        )
+
+    def build_network_telemetry_snapshot(self) -> ClientNetworkTelemetrySnapshot:
+        """Build an immutable live Network Inspector snapshot without exposing raw key material."""
+        captured_at_iso = _format_utc_timestamp_iso()
+        if (
+            self._is_connected
+            and self._session_snapshot is not None
+            and self._data_plane_link is not None
+        ):
+            session_snapshot = self._session_snapshot
+            link_telemetry = self._data_plane_link.build_telemetry_snapshot()
+            stream_metrics_by_id = self._data_plane_link.build_stream_telemetry_snapshots()
+            active_streams: list[NetworkStreamTelemetryEntry] = [
+                self._build_stream_telemetry_entry(
+                    stream_id=static_stream_id,
+                    stream_kind=static_kind,
+                    label=static_label,
+                    state="open",
+                    stream_metrics=stream_metrics_by_id.get(static_stream_id),
+                )
+                for static_stream_id, static_kind, static_label in (
+                    (GLOBAL_ROOM_STREAM_ID, "global_chat", "Global Room"),
+                    (DIRECT_MESSAGE_STREAM_ID, "direct_chat", "Direct Messages"),
+                )
+            ]
+
+            for transfer_summary in self._file_transfer_manager.active_transfer_stream_summaries():
+                transfer_metrics = stream_metrics_by_id.get(transfer_summary.stream_id)
+                stream_kind = (
+                    "file_upload"
+                    if transfer_summary.transfer_direction == "upload"
+                    else "file_download"
+                )
+                stream_state = (
+                    "reset"
+                    if transfer_metrics is not None and transfer_metrics.is_reset
+                    else "open"
+                )
+                active_streams.append(
+                    self._build_stream_telemetry_entry(
+                        stream_id=transfer_summary.stream_id,
+                        stream_kind=stream_kind,
+                        label=transfer_summary.filename,
+                        state=stream_state,
+                        stream_metrics=transfer_metrics,
+                        file_id=transfer_summary.file_id or None,
+                        progress_percentage=transfer_summary.progress_percentage,
+                    )
+                )
+
+            congestion_phase = (
+                "slow_start"
+                if link_telemetry.congestion_window_packets
+                < link_telemetry.slow_start_threshold_packets
+                else "congestion_avoidance"
+            )
+            smoothed_round_trip_time_milliseconds = (
+                link_telemetry.smoothed_round_trip_time_seconds * 1000.0
+                if link_telemetry.smoothed_round_trip_time_seconds is not None
+                else None
+            )
+            return ClientNetworkTelemetrySnapshot(
+                control_plane_state="connected",
+                is_encrypted=session_snapshot.is_encrypted,
+                cipher_suite=(
+                    SESSION_CIPHER_SUITE_LABEL if session_snapshot.is_encrypted else None
+                ),
+                session_key_fingerprint=session_snapshot.session_key_fingerprint,
+                session_id=session_snapshot.session_id,
+                server_control_plane_endpoint=(
+                    f"{session_snapshot.server_host}:"
+                    f"{session_snapshot.server_control_plane_port}"
+                ),
+                local_control_plane_endpoint=(
+                    f"{session_snapshot.local_ip_address}:"
+                    f"{session_snapshot.local_control_plane_tcp_port}"
+                ),
+                local_data_plane_udp_endpoint=(
+                    f"{session_snapshot.local_ip_address}:"
+                    f"{session_snapshot.local_data_plane_udp_port}"
+                ),
+                server_data_plane_udp_endpoint=(
+                    f"{session_snapshot.server_host}:"
+                    f"{session_snapshot.server_data_plane_udp_port}"
+                ),
+                congestion_window_packets=link_telemetry.congestion_window_packets,
+                available_window_packet_count=link_telemetry.available_window_packet_count,
+                slow_start_threshold_packets=link_telemetry.slow_start_threshold_packets,
+                congestion_phase=congestion_phase,
+                in_flight_packet_count=link_telemetry.in_flight_packet_count,
+                smoothed_round_trip_time_milliseconds=smoothed_round_trip_time_milliseconds,
+                retransmission_timeout_milliseconds=(
+                    link_telemetry.retransmission_timeout_seconds * 1000.0
+                ),
+                sack_fast_retransmission_count=link_telemetry.fast_retransmission_count,
+                timeout_retransmission_count=link_telemetry.timeout_retransmission_count,
+                total_retransmission_count=link_telemetry.total_retransmission_count,
+                heartbeats_sent_count=self._data_plane_link.heartbeats_sent_count,
+                heartbeats_acknowledged_count=(
+                    self._data_plane_link.heartbeats_acknowledged_count
+                ),
+                offline_outbox_count=len(self._offline_outbox),
+                active_streams=tuple(active_streams),
+                captured_at_iso=captured_at_iso,
+            )
+
+        if self._is_server_unreachable and self._reconnect_credentials is not None:
+            return self._build_inactive_network_telemetry_snapshot(
+                control_plane_state="offline_reconnecting",
+                captured_at_iso=captured_at_iso,
+                offline_snapshot=self._reconnect_credentials.last_session_snapshot,
+                offline_outbox_count=len(self._offline_outbox),
+            )
+
+        return self._build_inactive_network_telemetry_snapshot(
+            control_plane_state="disconnected",
+            captured_at_iso=captured_at_iso,
+        )
+
+    def _publish_network_telemetry_snapshot(self, *, should_force: bool = False) -> None:
+        """Publish a live `network_telemetry` SSE event, throttling high-frequency packet ticks."""
+        if not self._event_queues:
+            return
+        try:
+            current_monotonic_seconds = asyncio.get_running_loop().time()
+        except RuntimeError:
+            current_monotonic_seconds = 0.0
+
+        telemetry_snapshot = self.build_network_telemetry_snapshot()
+        has_retransmission_change = (
+            telemetry_snapshot.total_retransmission_count
+            != self._last_published_retransmission_count
+        )
+        has_first_round_trip_time_sample = (
+            not self._has_published_round_trip_time_sample
+            and telemetry_snapshot.smoothed_round_trip_time_milliseconds is not None
+        )
+        elapsed_since_last_seconds = (
+            current_monotonic_seconds - self._last_telemetry_publish_monotonic_seconds
+        )
+        if (
+            not should_force
+            and not has_retransmission_change
+            and not has_first_round_trip_time_sample
+            and elapsed_since_last_seconds
+            < MINIMUM_EVENT_DRIVEN_TELEMETRY_INTERVAL_SECONDS
+        ):
+            return
+
+        self._last_telemetry_publish_monotonic_seconds = current_monotonic_seconds
+        self._last_published_retransmission_count = (
+            telemetry_snapshot.total_retransmission_count
+        )
+        self._has_published_round_trip_time_sample = (
+            telemetry_snapshot.smoothed_round_trip_time_milliseconds is not None
+        )
+        self._publish_client_event(
+            "network_telemetry",
+            {"telemetry": telemetry_snapshot.to_dictionary()},
+        )
+
+    def _handle_data_plane_telemetry_changed(self) -> None:
+        """Respond to DataPlaneSessionLink ACK, heartbeat, or retransmission changes."""
+        self._publish_network_telemetry_snapshot(should_force=False)
+
+    def _handle_active_streams_changed(self) -> None:
+        """Immediately publish telemetry when a File Transfer Stream opens, resets, or closes."""
+        self._publish_network_telemetry_snapshot(should_force=True)
+
+    async def _run_telemetry_publish_loop(self) -> None:
+        """Periodically publish fresh live Network Inspector telemetry while connected."""
+        while self._is_connected:
+            await asyncio.sleep(self._telemetry_publish_interval_seconds)
+            if not self._is_connected:
+                break
+            self._publish_network_telemetry_snapshot(should_force=True)
 
     def subscribe_file_cards(self) -> asyncio.Queue[ClientFileCard]:
         """Create and register an asyncio.Queue receiving live FILE_CARD_NOTIFY cards."""
@@ -601,6 +893,7 @@ class LanStreamClient:
                 on_file_stream_segment=self._handle_delivered_file_stream_segment,
                 on_stream_reset=self._handle_inbound_stream_reset,
                 on_authenticated_activity=self._record_server_activity,
+                on_telemetry_changed=self._handle_data_plane_telemetry_changed,
             )
             await data_plane_link.start()
             self._data_plane_link = data_plane_link
@@ -615,6 +908,9 @@ class LanStreamClient:
             self._is_server_unreachable = False
             self._disconnect_reason_override = None
             self._last_server_activity_monotonic_seconds = event_loop.time()
+            self._last_telemetry_publish_monotonic_seconds = 0.0
+            self._last_published_retransmission_count = 0
+            self._has_published_round_trip_time_sample = False
             self._is_connected = True
             self._publish_client_event(
                 "session_connected",
@@ -627,6 +923,7 @@ class LanStreamClient:
                     "session": snapshot.to_dictionary(),
                 },
             )
+            self._publish_network_telemetry_snapshot(should_force=True)
             self._udp_receive_loop_task = event_loop.create_task(
                 self._run_data_plane_receive_loop()
             )
@@ -635,6 +932,9 @@ class LanStreamClient:
             )
             self._heartbeat_loop_task = event_loop.create_task(
                 self._run_heartbeat_loop()
+            )
+            self._telemetry_publish_loop_task = event_loop.create_task(
+                self._run_telemetry_publish_loop()
             )
             self._flush_offline_outbox()
             return snapshot
@@ -896,6 +1196,7 @@ class LanStreamClient:
                     is_server_unreachable=False,
                 ),
             )
+            self._publish_network_telemetry_snapshot(should_force=True)
 
     def _start_outbound_chat_message(
         self,
@@ -968,6 +1269,7 @@ class LanStreamClient:
                     "offline_outbox_count": len(self._offline_outbox),
                 },
             )
+            self._publish_network_telemetry_snapshot(should_force=True)
             return initial_client_message
 
         self._publish_client_event(
@@ -1547,6 +1849,7 @@ class LanStreamClient:
                         is_server_unreachable=True,
                     ),
                 )
+                self._publish_network_telemetry_snapshot(should_force=True)
             else:
                 self._clear_conversation_history()
                 if is_unexpected_disconnect:
@@ -1557,6 +1860,7 @@ class LanStreamClient:
                             is_server_unreachable=False,
                         ),
                     )
+                    self._publish_network_telemetry_snapshot(should_force=True)
 
     async def _stop_data_plane_runtime(
         self,
@@ -1570,6 +1874,15 @@ class LanStreamClient:
                 self._heartbeat_loop_task.cancel()
                 await asyncio.gather(self._heartbeat_loop_task, return_exceptions=True)
             self._heartbeat_loop_task = None
+        if self._telemetry_publish_loop_task is not None:
+            current_running_task = asyncio.current_task()
+            if self._telemetry_publish_loop_task is not current_running_task:
+                self._telemetry_publish_loop_task.cancel()
+                await asyncio.gather(
+                    self._telemetry_publish_loop_task,
+                    return_exceptions=True,
+                )
+            self._telemetry_publish_loop_task = None
         await self._file_transfer_manager.stop_all_transfers(
             data_plane_link=self._data_plane_link,
             should_mark_interrupted=should_mark_interrupted,

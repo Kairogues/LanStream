@@ -13,6 +13,7 @@
     <!-- Connection & Authentication View -->
     <section id="auth-view" class="auth-stage" aria-label="Connect and Sign In">
       <div class="auth-card">
+        <div class="auth-card-accent-bar" aria-hidden="true"></div>
         <header class="auth-card-header">
           <div class="brand-lockup">
             <div class="brand-mark" aria-hidden="true">
@@ -80,10 +81,16 @@
             Connect &amp; Sign In
           </button>
         </form>
+
+        <footer class="auth-protocol-strip mono-text" aria-label="Protocol Transport Summary">
+          <span class="protocol-chip">TCP Control</span>
+          <span class="protocol-chip">Multi-Stream UDP</span>
+          <span class="protocol-chip protocol-chip-secure">AES-256-GCM</span>
+        </footer>
       </div>
     </section>
 
-    <!-- Authenticated Workspace View -->
+    <!-- Authenticated Three-Pane Precision Workspace View -->
     <section id="workspace-view" class="workspace-grid" aria-label="LanStream Workspace" hidden>
       <aside class="workspace-sidebar" aria-label="Session, Conversations, and Online Users">
         <div class="sidebar-top">
@@ -185,60 +192,91 @@
             <span class="topbar-separator" aria-hidden="true">/</span>
             <span id="connected-server-endpoint" class="topbar-endpoint mono-text">127.0.0.1:9000</span>
           </div>
-          <div class="topbar-telemetry-pills">
-            <span class="telemetry-pill">
-              <span class="telemetry-pill-label">Session</span>
-              <code id="metric-session-id" class="mono-text">#0</code>
-            </span>
-            <span class="telemetry-pill">
-              <span class="telemetry-pill-label">Local UDP</span>
-              <code id="metric-local-udp" class="mono-text">127.0.0.1:0</code>
-            </span>
-            <span class="telemetry-pill">
-              <span class="telemetry-pill-label">Online</span>
-              <code id="metric-online-count" class="mono-text">0</code>
-            </span>
-            <span class="telemetry-pill">
-              <span class="telemetry-pill-label">Control</span>
-              <code id="control-plane-port-value" class="mono-text">TCP</code>
-            </span>
-            <span class="telemetry-pill">
-              <span class="telemetry-pill-label">Data</span>
-              <code id="server-udp-port-value" class="mono-text">UDP</code>
-            </span>
+          <div class="topbar-right-controls">
+            <div class="topbar-telemetry-pills">
+              <span class="telemetry-pill">
+                <span class="telemetry-pill-label">Session</span>
+                <code id="metric-session-id" class="mono-text">#0</code>
+              </span>
+              <span class="telemetry-pill">
+                <span class="telemetry-pill-label">Local UDP</span>
+                <code id="metric-local-udp" class="mono-text">127.0.0.1:0</code>
+              </span>
+              <span class="telemetry-pill">
+                <span class="telemetry-pill-label">Online</span>
+                <code id="metric-online-count" class="mono-text">0</code>
+              </span>
+              <span class="telemetry-pill">
+                <span class="telemetry-pill-label">Control</span>
+                <code id="control-plane-port-value" class="mono-text">TCP</code>
+              </span>
+              <span class="telemetry-pill">
+                <span class="telemetry-pill-label">Data</span>
+                <code id="server-udp-port-value" class="mono-text">UDP</code>
+              </span>
+            </div>
+            <button id="network-inspector-toggle-button" type="button" class="inspector-toggle-button"
+              aria-expanded="false" aria-controls="network-inspector-drawer"
+              title="Toggle live Network Inspector drawer (Alt+I)">
+              <span id="network-inspector-toggle-dot" class="inspector-toggle-dot" aria-hidden="true"></span>
+              <svg class="inspector-toggle-icon" width="15" height="15" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"
+                aria-hidden="true">
+                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+              </svg>
+              <span>Network Inspector</span>
+              <code id="network-inspector-toggle-metric" class="inspector-toggle-metric mono-text">cwnd --</code>
+            </button>
           </div>
         </header>
 
         <div id="offline-reconnect-banner" class="offline-reconnect-banner" role="alert" hidden>
-          <div class="offline-banner-copy">
-            <span class="offline-banner-title">Server unreachable — Reconnect</span>
-            <span id="offline-outbox-summary" class="offline-banner-subtitle">
-              File uploads are disabled while offline. Text messages will queue in the Offline Outbox.
+          <div class="offline-banner-leading">
+            <span class="offline-banner-icon" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z">
+                </path>
+                <line x1="12" y1="9" x2="12" y2="13"></line>
+                <line x1="12" y1="17" x2="12.01" y2="17"></line>
+              </svg>
             </span>
+            <div class="offline-banner-copy">
+              <span class="offline-banner-title">Server unreachable — Reconnect</span>
+              <span id="offline-outbox-summary" class="offline-banner-subtitle">
+                File uploads are disabled while offline. Text messages will queue in the Offline Outbox.
+              </span>
+            </div>
           </div>
           <button id="reconnect-button" type="button" class="reconnect-button">Reconnect</button>
         </div>
 
-        <section id="conversation-feed" class="conversation-feed" aria-label="Conversation Messages">
+        <div class="conversation-stage">
           <div id="file-drop-overlay" class="file-drop-overlay" hidden>
             <div class="file-drop-card">
-              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                <polyline points="17 8 12 3 7 8"></polyline>
-                <line x1="12" y1="3" x2="12" y2="15"></line>
-              </svg>
+              <div class="file-drop-icon-ring" aria-hidden="true">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                  stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+              </div>
               <div class="file-drop-title">Drop file to start 1-to-1 UDP File Transfer</div>
-              <div class="file-drop-subtitle mono-text">1,200-byte MTU-safe chunks · SHA-256 verified</div>
+              <div class="file-drop-subtitle mono-text">1,200-byte MTU-safe chunks · 64-bit SACK · SHA-256 verified
+              </div>
             </div>
           </div>
-          <div id="message-list" class="message-list" role="log" aria-live="polite"></div>
-        </section>
+          <section id="conversation-feed" class="conversation-feed" aria-label="Conversation Messages">
+            <div id="message-list" class="message-list" role="log" aria-live="polite"></div>
+          </section>
+        </div>
 
         <footer class="workspace-composer">
           <div id="composer-error-banner" class="composer-error-banner" role="alert" hidden></div>
           <form id="message-composer-form" class="composer-form" novalidate>
-            <input id="file-upload-input" type="file" class="visually-hidden" aria-label="Select file for File Transfer">
+            <input id="file-upload-input" type="file" class="visually-hidden"
+              aria-label="Select file for File Transfer">
             <button id="attach-file-button" type="button" class="attach-file-button"
               title="Share a file over a dedicated reliable UDP Stream">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"
@@ -264,6 +302,153 @@
           </form>
         </footer>
       </main>
+
+      <!-- Collapsible Right-Hand Live Network Inspector Drawer -->
+      <aside id="network-inspector-drawer" class="network-inspector-drawer" aria-label="Network Inspector Telemetry"
+        aria-hidden="true">
+        <div class="network-inspector-inner">
+          <header class="inspector-header">
+            <div class="inspector-title-block">
+              <h2 class="inspector-title">Network Inspector</h2>
+              <span id="inspector-stream-status-pill" class="inspector-state-pill mono-text">Idle</span>
+            </div>
+            <button id="network-inspector-close-button" type="button" class="inspector-close-button"
+              aria-label="Collapse Network Inspector" title="Collapse Network Inspector">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18"></line>
+                <line x1="6" y1="6" x2="18" y2="18"></line>
+              </svg>
+            </button>
+          </header>
+
+          <div class="inspector-scroll-body">
+            <!-- Control Plane & Data Plane Transport State -->
+            <section class="inspector-section" aria-label="Transport Plane Endpoints">
+              <div class="inspector-section-header">
+                <h3 class="inspector-section-title">Transport Planes</h3>
+                <code id="inspector-session-id" class="inspector-subtle-badge mono-text">Session --</code>
+              </div>
+              <div class="inspector-card">
+                <div class="inspector-kv-row">
+                  <span class="inspector-kv-label">Control Plane (TCP)</span>
+                  <span id="inspector-control-plane-state"
+                    class="inspector-plane-badge inspector-plane-disconnected">Disconnected</span>
+                </div>
+                <div class="inspector-kv-row">
+                  <span class="inspector-kv-label">Server TCP</span>
+                  <code id="inspector-control-plane-endpoint" class="inspector-kv-value mono-text">--</code>
+                </div>
+                <div class="inspector-kv-row">
+                  <span class="inspector-kv-label">Local TCP</span>
+                  <code id="inspector-local-tcp-endpoint" class="inspector-kv-value mono-text">--</code>
+                </div>
+                <div class="inspector-divider"></div>
+                <div class="inspector-kv-row">
+                  <span class="inspector-kv-label">Bound Data Plane UDP</span>
+                  <code id="inspector-local-udp-endpoint" class="inspector-kv-value mono-text">--</code>
+                </div>
+                <div class="inspector-kv-row">
+                  <span class="inspector-kv-label">Server Data Plane UDP</span>
+                  <code id="inspector-server-udp-endpoint" class="inspector-kv-value mono-text">--</code>
+                </div>
+                <div class="inspector-kv-row">
+                  <span class="inspector-kv-label">UDP Heartbeats</span>
+                  <code id="inspector-heartbeat-summary" class="inspector-kv-value mono-text">0 sent · 0 ack</code>
+                </div>
+              </div>
+            </section>
+
+            <!-- CUBIC Congestion Control, RTT, and SACK Retransmissions -->
+            <section class="inspector-section" aria-label="Congestion Control and Reliability">
+              <div class="inspector-section-header">
+                <h3 class="inspector-section-title">Data Plane Reliability</h3>
+                <span id="inspector-cubic-phase" class="inspector-phase-pill mono-text">Idle</span>
+              </div>
+
+              <div class="inspector-kpi-grid">
+                <div class="inspector-kpi-card">
+                  <span class="inspector-kpi-label">CUBIC cwnd</span>
+                  <code id="inspector-cubic-cwnd" class="inspector-kpi-value mono-text">0.0 pkts</code>
+                  <div class="inspector-micro-track" aria-hidden="true">
+                    <div id="inspector-cubic-bar-fill" class="inspector-micro-fill"></div>
+                  </div>
+                </div>
+
+                <div class="inspector-kpi-card">
+                  <span class="inspector-kpi-label">Smoothed RTT</span>
+                  <code id="inspector-smoothed-rtt" class="inspector-kpi-value mono-text">-- ms</code>
+                  <span id="inspector-rto-ms" class="inspector-kpi-subvalue mono-text">RTO 1000.0 ms</span>
+                </div>
+
+                <div class="inspector-kpi-card">
+                  <span class="inspector-kpi-label">SACK Retransmits</span>
+                  <code id="inspector-sack-retransmits" class="inspector-kpi-value mono-text">0</code>
+                  <span id="inspector-retransmit-breakdown" class="inspector-kpi-subvalue mono-text">Total 0 · Timeout
+                    0</span>
+                </div>
+
+                <div class="inspector-kpi-card">
+                  <span class="inspector-kpi-label">In-Flight Window</span>
+                  <code id="inspector-in-flight-packets" class="inspector-kpi-value mono-text">0 / 0</code>
+                  <span id="inspector-outbox-summary" class="inspector-kpi-subvalue mono-text">Outbox 0 queued</span>
+                </div>
+              </div>
+
+              <div class="inspector-sparkline-card">
+                <div class="inspector-sparkline-header">
+                  <span class="inspector-sparkline-title">Live CUBIC cwnd Trajectory</span>
+                  <code id="inspector-cubic-sparkline-range" class="inspector-sparkline-range mono-text">2 – 256
+                    pkts</code>
+                </div>
+                <svg id="inspector-cubic-sparkline" class="inspector-sparkline-svg" viewBox="0 0 300 64"
+                  preserveAspectRatio="none" role="img" aria-label="Live CUBIC congestion window trend">
+                  <line x1="0" y1="16" x2="300" y2="16" class="sparkline-grid-line"></line>
+                  <line x1="0" y1="32" x2="300" y2="32" class="sparkline-grid-line"></line>
+                  <line x1="0" y1="48" x2="300" y2="48" class="sparkline-grid-line"></line>
+                  <path id="inspector-cubic-sparkline-area" class="sparkline-area" d=""></path>
+                  <path id="inspector-cubic-sparkline-path" class="sparkline-line" d=""></path>
+                </svg>
+              </div>
+            </section>
+
+            <!-- Active Multi-Stream Multiplexing Table -->
+            <section class="inspector-section" aria-label="Active Data Plane Streams">
+              <div class="inspector-section-header">
+                <h3 class="inspector-section-title">Active Streams</h3>
+                <span id="inspector-active-streams-count" class="count-pill mono-text">0</span>
+              </div>
+              <ul id="inspector-active-streams-list" class="inspector-streams-list" aria-live="polite"></ul>
+            </section>
+
+            <!-- Session Encryption Fingerprint -->
+            <section class="inspector-section" aria-label="Session Cryptography">
+              <div class="inspector-section-header">
+                <h3 class="inspector-section-title">Session Security</h3>
+                <span id="inspector-encryption-badge" class="inspector-security-pill">Unencrypted</span>
+              </div>
+              <div class="inspector-security-card">
+                <div class="inspector-kv-row">
+                  <span class="inspector-kv-label">Cipher Suite</span>
+                  <code id="inspector-cipher-suite" class="inspector-kv-value mono-text">--</code>
+                </div>
+                <div class="inspector-fingerprint-box">
+                  <span class="inspector-fingerprint-label">AES-256-GCM Key Fingerprint</span>
+                  <code id="inspector-key-fingerprint" class="inspector-fingerprint-value mono-text">----</code>
+                </div>
+                <p class="inspector-security-footnote">
+                  Truncated SHA-256 digest of the ephemeral Session key. Raw key material is never exposed.
+                </p>
+              </div>
+            </section>
+          </div>
+
+          <footer class="inspector-footer mono-text">
+            <span>SSE · 127.0.0.1 UI Bridge</span>
+            <span id="inspector-captured-timestamp">--:--:--</span>
+          </footer>
+        </div>
+      </aside>
     </section>
   </div>
 

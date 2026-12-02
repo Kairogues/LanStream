@@ -17,6 +17,7 @@ from lanstream.client.chat_history_store import (
     FileTransferDirection,
     FileTransferState,
 )
+from lanstream.client.network_telemetry import ActiveFileTransferStreamSummary
 from lanstream.protocol import (
     DATA_PLANE_FLAG_FILE_METADATA,
     FIRST_CLIENT_FILE_TRANSFER_STREAM_ID,
@@ -54,6 +55,7 @@ PROGRESS_PUBLISH_MINIMUM_INTERVAL_SECONDS: float = 0.04
 BYTES_PER_MEGABYTE: float = 1024.0 * 1024.0
 
 ProgressEventCallback = Callable[[str, dict[str, object]], None]
+ActiveStreamsChangedCallback = Callable[[], None]
 
 
 @dataclass(frozen=True)
@@ -161,11 +163,15 @@ class ClientFileTransferManager:
         history_store: ClientChatHistoryStore,
         publish_event: ProgressEventCallback,
         download_directory: Path,
+        on_active_streams_changed: ActiveStreamsChangedCallback | None = None,
     ) -> None:
         """Bind history store, SSE event callback, and local verified download directory."""
         self._history_store: ClientChatHistoryStore = history_store
         self._publish_event: ProgressEventCallback = publish_event
         self._download_directory: Path = download_directory
+        self._on_active_streams_changed: ActiveStreamsChangedCallback | None = (
+            on_active_streams_changed
+        )
         self._next_upload_stream_id: int = FIRST_CLIENT_FILE_TRANSFER_STREAM_ID
         self._background_transfer_tasks: set[asyncio.Task[None]] = set()
         self._active_upload_file_ids_by_stream: dict[int, str] = {}
@@ -188,6 +194,81 @@ class ClientFileTransferManager:
     def download_directory(self) -> Path:
         """Return the configured local directory where verified downloads are saved."""
         return self._download_directory
+
+    def _build_transfer_stream_summary(
+        self,
+        *,
+        stream_id: int,
+        file_id: str,
+        transfer_direction: FileTransferDirection,
+        fallback_transfer_state: FileTransferState,
+    ) -> ActiveFileTransferStreamSummary:
+        """Assemble an ActiveFileTransferStreamSummary using local File Card metadata when available."""
+        file_card = self._history_store.lookup_file_card(file_id)
+        return ActiveFileTransferStreamSummary(
+            stream_id=stream_id,
+            transfer_direction=str(transfer_direction),
+            file_id=file_id,
+            filename=(
+                file_card.wire_record.filename if file_card is not None else file_id
+            ),
+            progress_percentage=(
+                file_card.progress_percentage if file_card is not None else 0.0
+            ),
+            transfer_state=(
+                str(file_card.transfer_state)
+                if file_card is not None
+                else str(fallback_transfer_state)
+            ),
+        )
+
+    def active_transfer_stream_summaries(self) -> tuple[ActiveFileTransferStreamSummary, ...]:
+        """Return sorted read-only summaries of every active upload or download File Transfer Stream."""
+        summaries_by_stream_id: dict[int, ActiveFileTransferStreamSummary] = {}
+
+        for upload_stream_id, upload_file_id in self._active_upload_file_ids_by_stream.items():
+            summaries_by_stream_id[upload_stream_id] = self._build_transfer_stream_summary(
+                stream_id=upload_stream_id,
+                file_id=upload_file_id,
+                transfer_direction=FileTransferDirection.UPLOAD,
+                fallback_transfer_state=FileTransferState.UPLOADING,
+            )
+
+        for pending_download in self._pending_downloads_by_file_id.values():
+            assigned_stream_id = pending_download.assigned_stream_id
+            if (
+                assigned_stream_id is None
+                or assigned_stream_id in self._completed_or_aborted_download_streams
+            ):
+                continue
+            summaries_by_stream_id[assigned_stream_id] = self._build_transfer_stream_summary(
+                stream_id=assigned_stream_id,
+                file_id=pending_download.file_id,
+                transfer_direction=FileTransferDirection.DOWNLOAD,
+                fallback_transfer_state=FileTransferState.DOWNLOADING,
+            )
+
+        for inbound_stream_id in self._inbound_download_streams:
+            if inbound_stream_id in summaries_by_stream_id:
+                continue
+            summaries_by_stream_id[inbound_stream_id] = ActiveFileTransferStreamSummary(
+                stream_id=inbound_stream_id,
+                transfer_direction=str(FileTransferDirection.DOWNLOAD),
+                file_id="",
+                filename=f"Stream {inbound_stream_id} Download",
+                progress_percentage=0.0,
+                transfer_state=str(FileTransferState.DOWNLOADING),
+            )
+
+        return tuple(
+            summaries_by_stream_id[stream_id]
+            for stream_id in sorted(summaries_by_stream_id.keys())
+        )
+
+    def _notify_active_streams_changed(self) -> None:
+        """Invoke the optional active-stream telemetry callback when File Transfer Streams change."""
+        if self._on_active_streams_changed is not None:
+            self._on_active_streams_changed()
 
     def get_verified_download_file(self, file_id: str) -> tuple[str, Path] | None:
         """Return `(filename, verified_file_path)` when file_id was downloaded and SHA-256 verified."""
@@ -427,6 +508,7 @@ class ClientFileTransferManager:
             pending_state.assigned_stream_id = download_ready_record.stream_id
             if not pending_state.ready_future.done():
                 pending_state.ready_future.set_result(updated_card)
+        self._notify_active_streams_changed()
         return updated_card
 
     def fail_awaiting_download_request(self, control_plane_error: Exception) -> None:
@@ -474,6 +556,7 @@ class ClientFileTransferManager:
             stream_state.worker_task = asyncio.get_running_loop().create_task(
                 self._run_inbound_download_worker(stream_state, data_plane_link)
             )
+            self._notify_active_streams_changed()
 
         stream_state.segment_queue.put_nowait(delivered_segment)
 
@@ -528,6 +611,7 @@ class ClientFileTransferManager:
                     )
             if upload_task is not None and not upload_task.done():
                 upload_task.cancel()
+            self._notify_active_streams_changed()
             return
 
         if stream_id >= FIRST_SERVER_FILE_TRANSFER_STREAM_ID and stream_id % 2 == 1:
@@ -561,6 +645,7 @@ class ClientFileTransferManager:
                         pending_download.ready_future.set_exception(reset_error)
                     if not pending_download.completion_future.done():
                         pending_download.completion_future.set_exception(reset_error)
+            self._notify_active_streams_changed()
 
     async def start_file_upload(
         self,
@@ -658,6 +743,7 @@ class ClientFileTransferManager:
         self._active_upload_tasks_by_stream[allocated_stream_id] = upload_task
         self._background_transfer_tasks.add(upload_task)
         upload_task.add_done_callback(self._background_transfer_tasks.discard)
+        self._notify_active_streams_changed()
         return stored_initial_card, completion_future
 
     def _allocate_even_upload_stream_id(self) -> int:
@@ -998,6 +1084,7 @@ class ClientFileTransferManager:
         finally:
             self._completed_or_aborted_download_streams.add(stream_state.stream_id)
             self._inbound_download_streams.pop(stream_state.stream_id, None)
+            self._notify_active_streams_changed()
             if not has_verified_and_saved:
                 await asyncio.to_thread(
                     close_and_unlink_part_file_sync,
@@ -1260,6 +1347,7 @@ class ClientFileTransferManager:
             self._active_upload_tasks_by_stream.pop(stream_id, None)
             self._upload_completion_futures.pop(metadata_record.file_id, None)
             self._awaiting_server_card_futures.pop(metadata_record.file_id, None)
+            self._notify_active_streams_changed()
             if input_file_handle is not None:
                 await asyncio.to_thread(input_file_handle.close)
             if should_delete_source_after_upload:

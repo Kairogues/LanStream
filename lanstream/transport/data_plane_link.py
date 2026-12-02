@@ -80,10 +80,24 @@ class DataPlaneTelemetrySnapshot:
         return self.fast_retransmission_count + self.timeout_retransmission_count
 
 
+@dataclass(frozen=True)
+class DataPlaneStreamTelemetrySnapshot:
+    """Live per-Stream packet window and ordering counters on a DataPlaneSessionLink."""
+
+    stream_id: int
+    in_flight_packet_count: int
+    queued_unsent_packet_count: int
+    highest_acknowledged_sequence_number: int
+    cumulative_received_sequence_number: int
+    out_of_order_buffered_packet_count: int
+    is_reset: bool
+
+
 MessageDeliveredCallback = Callable[[DeliveredStreamMessage], None]
 FileStreamSegmentCallback = Callable[[DeliveredFileStreamSegment], None]
 StreamResetCallback = Callable[[int, StreamResetRecord], None]
 AuthenticatedActivityCallback = Callable[[], None]
+TelemetryChangedCallback = Callable[[], None]
 
 
 class DataPlaneSessionLink:
@@ -100,6 +114,7 @@ class DataPlaneSessionLink:
         on_file_stream_segment: FileStreamSegmentCallback | None = None,
         on_stream_reset: StreamResetCallback | None = None,
         on_authenticated_activity: AuthenticatedActivityCallback | None = None,
+        on_telemetry_changed: TelemetryChangedCallback | None = None,
         initial_retransmission_timeout_seconds: float = INITIAL_RETRANSMISSION_TIMEOUT_SECONDS,
         retransmission_check_interval_seconds: float = DEFAULT_RETRANSMISSION_CHECK_INTERVAL_SECONDS,
         initial_congestion_window_packets: float = INITIAL_CONGESTION_WINDOW_PACKETS,
@@ -118,6 +133,9 @@ class DataPlaneSessionLink:
         self._on_stream_reset: StreamResetCallback | None = on_stream_reset
         self._on_authenticated_activity: AuthenticatedActivityCallback | None = (
             on_authenticated_activity
+        )
+        self._on_telemetry_changed: TelemetryChangedCallback | None = (
+            on_telemetry_changed
         )
         self._retransmission_check_interval_seconds: float = (
             retransmission_check_interval_seconds
@@ -194,6 +212,46 @@ class DataPlaneSessionLink:
             fast_retransmission_count=self._fast_retransmission_count,
             timeout_retransmission_count=self._timeout_retransmission_count,
         )
+
+    def build_stream_telemetry_snapshots(self) -> dict[int, DataPlaneStreamTelemetrySnapshot]:
+        """Capture per-Stream in-flight, queued, and ordering counters across known Streams."""
+        known_stream_ids = (
+            set(self._send_trackers_by_stream.keys())
+            | set(self._receive_buffers_by_stream.keys())
+            | self._reset_stream_ids
+        )
+        snapshots_by_stream: dict[int, DataPlaneStreamTelemetrySnapshot] = {}
+        for stream_id in sorted(known_stream_ids):
+            send_tracker = self._send_trackers_by_stream.get(stream_id)
+            receive_buffer = self._receive_buffers_by_stream.get(stream_id)
+            snapshots_by_stream[stream_id] = DataPlaneStreamTelemetrySnapshot(
+                stream_id=stream_id,
+                in_flight_packet_count=(
+                    send_tracker.in_flight_segment_count if send_tracker is not None else 0
+                ),
+                queued_unsent_packet_count=(
+                    send_tracker.queued_unsent_segment_count
+                    if send_tracker is not None
+                    else 0
+                ),
+                highest_acknowledged_sequence_number=(
+                    send_tracker.highest_acknowledged_sequence_number
+                    if send_tracker is not None
+                    else 0
+                ),
+                cumulative_received_sequence_number=(
+                    receive_buffer.cumulative_acknowledgment_number
+                    if receive_buffer is not None
+                    else 0
+                ),
+                out_of_order_buffered_packet_count=(
+                    receive_buffer.out_of_order_buffered_segment_count
+                    if receive_buffer is not None
+                    else 0
+                ),
+                is_reset=stream_id in self._reset_stream_ids,
+            )
+        return snapshots_by_stream
 
     async def start(self) -> None:
         """Start the periodic per-packet timeout expiration check task on the running loop."""
@@ -409,6 +467,8 @@ class DataPlaneSessionLink:
                 )
                 self._timeout_retransmission_count += 1
                 retransmitted_packet_count += 1
+        if retransmitted_packet_count > 0 and self._on_telemetry_changed is not None:
+            self._on_telemetry_changed()
         return retransmitted_packet_count
 
     async def _run_retransmission_timer_loop(self) -> None:
@@ -457,6 +517,8 @@ class DataPlaneSessionLink:
             except DataPlanePacketError:
                 return
             self._heartbeats_acknowledged_count += 1
+            if self._on_telemetry_changed is not None:
+                self._on_telemetry_changed()
             return
 
         if packet_header.packet_type in (
@@ -565,6 +627,8 @@ class DataPlaneSessionLink:
                 self._fast_retransmission_count += 1
 
             self._flush_send_window(current_monotonic_seconds)
+            if self._on_telemetry_changed is not None:
+                self._on_telemetry_changed()
 
     def _flush_send_window(self, current_monotonic_seconds: float) -> None:
         """Transmit unsent segments in priority + round-robin Stream order up to the CUBIC window."""

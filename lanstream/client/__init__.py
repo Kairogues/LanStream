@@ -10,6 +10,7 @@ from lanstream.client.chat_history_store import (
     FileTransferState,
 )
 from lanstream.client.control_plane_client import (
+    DEFAULT_TELEMETRY_PUBLISH_INTERVAL_SECONDS,
     ClientAuthenticationError,
     ClientControlPlaneError,
     ClientSessionEvent,
@@ -26,6 +27,12 @@ from lanstream.client.entrypoint import (
     run_client_coroutine,
 )
 from lanstream.client.file_transfer_manager import CompletedFileDownload
+from lanstream.client.network_telemetry import (
+    SESSION_CIPHER_SUITE_LABEL,
+    ActiveFileTransferStreamSummary,
+    ClientNetworkTelemetrySnapshot,
+    NetworkStreamTelemetryEntry,
+)
 from lanstream.client.server_discovery import (
     DEFAULT_SERVER_DISCOVERY_TIMEOUT_SECONDS,
     MAXIMUM_SERVER_DISCOVERY_TIMEOUT_SECONDS,
@@ -37,23 +44,28 @@ from lanstream.client.server_discovery import (
 )
 
 __all__: list[str] = [
+    "ActiveFileTransferStreamSummary",
     "ClientAuthenticationError",
     "ClientChatHistoryStore",
     "ClientChatMessage",
     "ClientConfiguration",
     "ClientControlPlaneError",
     "ClientFileCard",
+    "ClientNetworkTelemetrySnapshot",
     "ClientSessionEvent",
     "ClientSessionSnapshot",
     "CompletedFileDownload",
     "DEFAULT_DOWNLOAD_DIRECTORY",
     "DEFAULT_SERVER_DISCOVERY_TIMEOUT_SECONDS",
+    "DEFAULT_TELEMETRY_PUBLISH_INTERVAL_SECONDS",
     "DiscoveredServerEndpoint",
     "FileTransferDirection",
     "FileTransferState",
     "LanStreamClient",
     "MAXIMUM_SERVER_DISCOVERY_TIMEOUT_SECONDS",
     "MINIMUM_SERVER_DISCOVERY_TIMEOUT_SECONDS",
+    "NetworkStreamTelemetryEntry",
+    "SESSION_CIPHER_SUITE_LABEL",
     "ServerDiscoveryError",
     "ServerUnreachableError",
     "build_client_argument_parser",

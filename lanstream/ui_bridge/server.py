@@ -149,6 +149,12 @@ class UiBridgeSessionEventProtocol(Protocol):
     def payload(self) -> dict[str, object]: ...
 
 
+class UiBridgeNetworkTelemetryProtocol(Protocol):
+    """Structural protocol for a live Client Network Inspector telemetry snapshot."""
+
+    def to_dictionary(self) -> dict[str, object]: ...
+
+
 class UiBridgeClientProtocol(Protocol):
     """Structural protocol decoupling UiBridgeServer from concrete Client imports."""
 
@@ -212,6 +218,10 @@ class UiBridgeClientProtocol(Protocol):
     async def start_file_download(self, file_id: str) -> UiBridgeFileCardProtocol: ...
 
     def get_verified_download_file(self, file_id: str) -> tuple[str, Path] | None: ...
+
+    def build_network_telemetry_snapshot(
+        self,
+    ) -> UiBridgeNetworkTelemetryProtocol: ...
 
     async def disconnect(self) -> None: ...
 
@@ -375,6 +385,9 @@ class UiBridgeServer:
             "file_cards": [
                 file_card.to_dictionary() for file_card in self._client.file_cards
             ],
+            "network_telemetry": (
+                self._client.build_network_telemetry_snapshot().to_dictionary()
+            ),
             "defaults": {
                 "server_host": self._default_server_host,
                 "server_control_plane_port": self._default_server_control_plane_port,

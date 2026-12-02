@@ -82,6 +82,11 @@ class StreamReceiveBuffer:
         """Return the highest contiguous sequence_number received without gaps."""
         return self._cumulative_acknowledgment_number
 
+    @property
+    def out_of_order_buffered_segment_count(self) -> int:
+        """Return the count of out-of-order segments waiting in this Stream reorder buffer."""
+        return len(self._out_of_order_segments_by_sequence)
+
     def compute_selective_acknowledgment(self) -> SelectiveAcknowledgmentExtension:
         """Build the cumulative acknowledgment number and 64-bit SACK bitmask (docs/PROTOCOL.md §4.6)."""
         bitmask_value = 0
@@ -295,6 +300,16 @@ class StreamSendTracker:
     def in_flight_segment_count(self) -> int:
         """Return the count of transmitted, not-yet-acknowledged segments on this Stream."""
         return len(self._unacknowledged_segments_by_sequence)
+
+    @property
+    def queued_unsent_segment_count(self) -> int:
+        """Return the count of segments queued behind the congestion window on this Stream."""
+        return len(self._unsent_segments_queue)
+
+    @property
+    def highest_acknowledged_sequence_number(self) -> int:
+        """Return the highest cumulative sequence number acknowledged by the remote endpoint."""
+        return self._highest_cumulative_acknowledgment_seen
 
     def enqueue_message_segments(
         self,

@@ -56,6 +56,89 @@
   const messageBodyInputElement = document.getElementById("message-body-input");
   const sendMessageButtonElement = document.getElementById("send-message-button");
 
+  const networkInspectorToggleButtonElement = document.getElementById(
+    "network-inspector-toggle-button"
+  );
+  const networkInspectorToggleDotElement = document.getElementById(
+    "network-inspector-toggle-dot"
+  );
+  const networkInspectorToggleMetricElement = document.getElementById(
+    "network-inspector-toggle-metric"
+  );
+  const networkInspectorDrawerElement = document.getElementById(
+    "network-inspector-drawer"
+  );
+  const networkInspectorCloseButtonElement = document.getElementById(
+    "network-inspector-close-button"
+  );
+  const inspectorStreamStatusPillElement = document.getElementById(
+    "inspector-stream-status-pill"
+  );
+  const inspectorSessionIdElement = document.getElementById("inspector-session-id");
+  const inspectorControlPlaneStateElement = document.getElementById(
+    "inspector-control-plane-state"
+  );
+  const inspectorControlPlaneEndpointElement = document.getElementById(
+    "inspector-control-plane-endpoint"
+  );
+  const inspectorLocalTcpEndpointElement = document.getElementById(
+    "inspector-local-tcp-endpoint"
+  );
+  const inspectorLocalUdpEndpointElement = document.getElementById(
+    "inspector-local-udp-endpoint"
+  );
+  const inspectorServerUdpEndpointElement = document.getElementById(
+    "inspector-server-udp-endpoint"
+  );
+  const inspectorHeartbeatSummaryElement = document.getElementById(
+    "inspector-heartbeat-summary"
+  );
+  const inspectorCubicPhaseElement = document.getElementById("inspector-cubic-phase");
+  const inspectorCongestionWindowElement = document.getElementById("inspector-cubic-cwnd");
+  const inspectorCubicBarFillElement = document.getElementById("inspector-cubic-bar-fill");
+  const inspectorCubicSparklinePathElement = document.getElementById(
+    "inspector-cubic-sparkline-path"
+  );
+  const inspectorCubicSparklineAreaElement = document.getElementById(
+    "inspector-cubic-sparkline-area"
+  );
+  const inspectorCubicSparklineRangeElement = document.getElementById(
+    "inspector-cubic-sparkline-range"
+  );
+  const inspectorSmoothedRoundTripTimeElement = document.getElementById(
+    "inspector-smoothed-rtt"
+  );
+  const inspectorRetransmissionTimeoutElement = document.getElementById("inspector-rto-ms");
+  const inspectorSackRetransmitsElement = document.getElementById(
+    "inspector-sack-retransmits"
+  );
+  const inspectorRetransmitBreakdownElement = document.getElementById(
+    "inspector-retransmit-breakdown"
+  );
+  const inspectorInFlightPacketsElement = document.getElementById(
+    "inspector-in-flight-packets"
+  );
+  const inspectorOutboxSummaryElement = document.getElementById("inspector-outbox-summary");
+  const inspectorActiveStreamsCountElement = document.getElementById(
+    "inspector-active-streams-count"
+  );
+  const inspectorActiveStreamsListElement = document.getElementById(
+    "inspector-active-streams-list"
+  );
+  const inspectorEncryptionBadgeElement = document.getElementById(
+    "inspector-encryption-badge"
+  );
+  const inspectorCipherSuiteElement = document.getElementById("inspector-cipher-suite");
+  const inspectorKeyFingerprintElement = document.getElementById(
+    "inspector-key-fingerprint"
+  );
+  const inspectorCapturedTimestampElement = document.getElementById(
+    "inspector-captured-timestamp"
+  );
+
+  const MAXIMUM_SPARKLINE_SAMPLE_COUNT = 32;
+  const MAXIMUM_CUBIC_WINDOW_PACKETS = 256;
+
   const AVATAR_COLOR_PALETTE = [
     { background: "#dbeafe", border: "#bfdbfe", foreground: "#1e40af" },
     { background: "#d1fae5", border: "#a7f3d0", foreground: "#065f46" },
@@ -103,6 +186,9 @@
     isUploadingFile: false,
     isReconnecting: false,
     dragEnterDepthCount: 0,
+    isNetworkInspectorOpen: false,
+    networkTelemetry: null,
+    cubicWindowHistory: [],
   };
 
   function getActiveOrOfflineSession() {
@@ -806,6 +892,35 @@
     const topRowElement = document.createElement("div");
     topRowElement.className = "file-card-top-row";
 
+    const fileIconBadgeElement = document.createElement("span");
+    fileIconBadgeElement.className = "file-card-icon-badge";
+    if (fileCardRecord.is_sha256_verified) {
+      fileIconBadgeElement.classList.add("file-card-icon-badge-verified");
+    } else if (transferState === "interrupted") {
+      fileIconBadgeElement.classList.add("file-card-icon-badge-interrupted");
+    }
+    fileIconBadgeElement.setAttribute("aria-hidden", "true");
+    const svgNamespace = "http://www.w3.org/2000/svg";
+    const documentSvgElement = document.createElementNS(svgNamespace, "svg");
+    documentSvgElement.setAttribute("width", "17");
+    documentSvgElement.setAttribute("height", "17");
+    documentSvgElement.setAttribute("viewBox", "0 0 24 24");
+    documentSvgElement.setAttribute("fill", "none");
+    documentSvgElement.setAttribute("stroke", "currentColor");
+    documentSvgElement.setAttribute("stroke-width", "2.1");
+    documentSvgElement.setAttribute("stroke-linecap", "round");
+    documentSvgElement.setAttribute("stroke-linejoin", "round");
+    const documentPathElement = document.createElementNS(svgNamespace, "path");
+    documentPathElement.setAttribute(
+      "d",
+      "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"
+    );
+    const foldPolylineElement = document.createElementNS(svgNamespace, "polyline");
+    foldPolylineElement.setAttribute("points", "14 2 14 8 20 8");
+    documentSvgElement.appendChild(documentPathElement);
+    documentSvgElement.appendChild(foldPolylineElement);
+    fileIconBadgeElement.appendChild(documentSvgElement);
+
     const titleGroupElement = document.createElement("div");
     titleGroupElement.className = "file-card-title-group";
 
@@ -819,6 +934,7 @@
 
     titleGroupElement.appendChild(filenameElement);
     titleGroupElement.appendChild(metaLineElement);
+    topRowElement.appendChild(fileIconBadgeElement);
     topRowElement.appendChild(titleGroupElement);
 
     const digestRowElement = document.createElement("div");
@@ -1177,6 +1293,371 @@
     renderThreadNavigation();
     renderOnlineUsersList();
     renderConversationMessages(true);
+    renderNetworkInspectorTelemetry();
+  }
+
+  function setNetworkInspectorOpen(shouldOpen) {
+    workspaceState.isNetworkInspectorOpen = Boolean(shouldOpen);
+    workspaceViewElement.classList.toggle(
+      "workspace-inspector-open",
+      workspaceState.isNetworkInspectorOpen
+    );
+    networkInspectorDrawerElement.classList.toggle(
+      "network-inspector-open",
+      workspaceState.isNetworkInspectorOpen
+    );
+    networkInspectorDrawerElement.setAttribute(
+      "aria-hidden",
+      workspaceState.isNetworkInspectorOpen ? "false" : "true"
+    );
+    networkInspectorToggleButtonElement.setAttribute(
+      "aria-expanded",
+      workspaceState.isNetworkInspectorOpen ? "true" : "false"
+    );
+    try {
+      window.sessionStorage.setItem(
+        "lanstream_network_inspector_open",
+        workspaceState.isNetworkInspectorOpen ? "1" : "0"
+      );
+    } catch (_storageError) {
+      // Ignore restricted browser storage environments.
+    }
+    if (workspaceState.isNetworkInspectorOpen) {
+      renderNetworkInspectorTelemetry();
+    }
+  }
+
+  function restoreNetworkInspectorDrawerPreference() {
+    try {
+      const savedPreference = window.sessionStorage.getItem(
+        "lanstream_network_inspector_open"
+      );
+      if (savedPreference === "1") {
+        setNetworkInspectorOpen(true);
+      }
+    } catch (_storageError) {
+      // Default to collapsed drawer when sessionStorage is unavailable.
+    }
+  }
+
+  function renderCubicWindowSparkline() {
+    const sampleValues = workspaceState.cubicWindowHistory;
+    if (!sampleValues.length) {
+      inspectorCubicSparklinePathElement.setAttribute("d", "");
+      inspectorCubicSparklineAreaElement.setAttribute("d", "");
+      inspectorCubicSparklineRangeElement.textContent = "2 – 256 pkts";
+      return;
+    }
+
+    const svgWidth = 300;
+    const svgHeight = 64;
+    const verticalPadding = 6;
+    const minimumSample = Math.min(...sampleValues);
+    const maximumSample = Math.max(...sampleValues);
+    const upperScaleBound = Math.max(20, Math.ceil(maximumSample * 1.15));
+    const lowerScaleBound = Math.max(0, Math.floor(Math.min(2, minimumSample)));
+    const verticalRange = Math.max(1, upperScaleBound - lowerScaleBound);
+
+    inspectorCubicSparklineRangeElement.textContent =
+      `min ${minimumSample.toFixed(1)} · peak ${maximumSample.toFixed(1)} pkts`;
+
+    const pointCoordinates = sampleValues.map((windowPacketsValue, sampleIndex) => {
+      const normalizedX =
+        sampleValues.length === 1
+          ? svgWidth
+          : (sampleIndex / (sampleValues.length - 1)) * svgWidth;
+      const normalizedRatio = Math.min(
+        1,
+        Math.max(0, (windowPacketsValue - lowerScaleBound) / verticalRange)
+      );
+      const plottedY =
+        svgHeight - verticalPadding - normalizedRatio * (svgHeight - verticalPadding * 2);
+      return {
+        xCoordinate: Number(normalizedX.toFixed(1)),
+        yCoordinate: Number(plottedY.toFixed(1)),
+      };
+    });
+
+    if (pointCoordinates.length === 1) {
+      const onlyPoint = pointCoordinates[0];
+      const flatLinePath = `M 0 ${onlyPoint.yCoordinate} L ${svgWidth} ${onlyPoint.yCoordinate}`;
+      inspectorCubicSparklinePathElement.setAttribute("d", flatLinePath);
+      inspectorCubicSparklineAreaElement.setAttribute(
+        "d",
+        `${flatLinePath} L ${svgWidth} ${svgHeight} L 0 ${svgHeight} Z`
+      );
+      return;
+    }
+
+    const linePathSegments = pointCoordinates.map((coordinate, pointIndex) =>
+      `${pointIndex === 0 ? "M" : "L"} ${coordinate.xCoordinate} ${coordinate.yCoordinate}`
+    );
+    const linePathData = linePathSegments.join(" ");
+    const lastPoint = pointCoordinates[pointCoordinates.length - 1];
+    const firstPoint = pointCoordinates[0];
+    const areaPathData =
+      `${linePathData} L ${lastPoint.xCoordinate} ${svgHeight} ` +
+      `L ${firstPoint.xCoordinate} ${svgHeight} Z`;
+
+    inspectorCubicSparklinePathElement.setAttribute("d", linePathData);
+    inspectorCubicSparklineAreaElement.setAttribute("d", areaPathData);
+  }
+
+  function formatStreamKindTag(streamKindValue) {
+    if (streamKindValue === "global_chat") {
+      return "Broadcast";
+    }
+    if (streamKindValue === "direct_chat") {
+      return "Direct";
+    }
+    if (streamKindValue === "file_upload") {
+      return "Upload";
+    }
+    if (streamKindValue === "file_download") {
+      return "Download";
+    }
+    return "Stream";
+  }
+
+  function renderActiveStreamsInspectorList(activeStreams) {
+    inspectorActiveStreamsListElement.textContent = "";
+    const normalizedStreams = Array.isArray(activeStreams) ? activeStreams : [];
+    inspectorActiveStreamsCountElement.textContent = String(normalizedStreams.length);
+
+    if (!normalizedStreams.length) {
+      const emptyItemElement = document.createElement("li");
+      emptyItemElement.className = "inspector-streams-empty";
+      emptyItemElement.textContent = "No active Data Plane Streams.";
+      inspectorActiveStreamsListElement.appendChild(emptyItemElement);
+      return;
+    }
+
+    normalizedStreams.forEach((streamEntry) => {
+      const listItemElement = document.createElement("li");
+      const isTransferStream =
+        streamEntry.stream_kind === "file_upload" ||
+        streamEntry.stream_kind === "file_download";
+      listItemElement.className = isTransferStream
+        ? "inspector-stream-item inspector-stream-item-transfer"
+        : "inspector-stream-item";
+
+      const topRowElement = document.createElement("div");
+      topRowElement.className = "inspector-stream-top-row";
+
+      const idAndLabelElement = document.createElement("div");
+      idAndLabelElement.className = "inspector-stream-id-label";
+
+      const idChipElement = document.createElement("span");
+      idChipElement.className =
+        streamEntry.stream_kind === "file_download"
+          ? "inspector-stream-id-chip inspector-stream-id-chip-download mono-text"
+          : "inspector-stream-id-chip mono-text";
+      idChipElement.textContent = `S${streamEntry.stream_id}`;
+
+      const nameSpanElement = document.createElement("span");
+      nameSpanElement.className = "inspector-stream-name";
+      nameSpanElement.textContent = String(streamEntry.label || `Stream ${streamEntry.stream_id}`);
+      nameSpanElement.title = nameSpanElement.textContent;
+
+      idAndLabelElement.appendChild(idChipElement);
+      idAndLabelElement.appendChild(nameSpanElement);
+
+      const kindTagElement = document.createElement("span");
+      kindTagElement.className = "inspector-stream-kind-tag mono-text";
+      if (
+        isTransferStream &&
+        typeof streamEntry.progress_percentage === "number"
+      ) {
+        kindTagElement.textContent =
+          `${formatStreamKindTag(streamEntry.stream_kind)} · ${streamEntry.progress_percentage.toFixed(0)}%`;
+      } else {
+        kindTagElement.textContent = formatStreamKindTag(streamEntry.stream_kind);
+      }
+
+      topRowElement.appendChild(idAndLabelElement);
+      topRowElement.appendChild(kindTagElement);
+
+      const metaRowElement = document.createElement("div");
+      metaRowElement.className = "inspector-stream-meta-row mono-text";
+
+      const flightTextElement = document.createElement("span");
+      flightTextElement.textContent =
+        `in-flight ${streamEntry.in_flight_packet_count || 0} · queued ${streamEntry.queued_unsent_packet_count || 0}`;
+
+      const ackTextElement = document.createElement("span");
+      ackTextElement.textContent =
+        `ack #${streamEntry.highest_acknowledged_sequence_number || 0} · rx #${streamEntry.cumulative_received_sequence_number || 0}`;
+
+      metaRowElement.appendChild(flightTextElement);
+      metaRowElement.appendChild(ackTextElement);
+
+      listItemElement.appendChild(topRowElement);
+      listItemElement.appendChild(metaRowElement);
+      inspectorActiveStreamsListElement.appendChild(listItemElement);
+    });
+  }
+
+  function renderNetworkInspectorTelemetry() {
+    const telemetry = workspaceState.networkTelemetry || {};
+    const hasTelemetrySnapshot = Boolean(workspaceState.networkTelemetry);
+    const controlPlaneState = String(telemetry.control_plane_state || "disconnected");
+
+    networkInspectorToggleDotElement.classList.remove(
+      "inspector-toggle-dot-connected",
+      "inspector-toggle-dot-offline"
+    );
+    inspectorStreamStatusPillElement.classList.remove(
+      "inspector-state-pill-live",
+      "inspector-state-pill-offline"
+    );
+    inspectorControlPlaneStateElement.classList.remove(
+      "inspector-plane-connected",
+      "inspector-plane-offline",
+      "inspector-plane-disconnected"
+    );
+
+    if (controlPlaneState === "connected") {
+      networkInspectorToggleDotElement.classList.add("inspector-toggle-dot-connected");
+      inspectorStreamStatusPillElement.classList.add("inspector-state-pill-live");
+      inspectorStreamStatusPillElement.textContent = "SSE Live";
+      inspectorControlPlaneStateElement.classList.add("inspector-plane-connected");
+      inspectorControlPlaneStateElement.textContent = "Connected";
+    } else if (controlPlaneState === "offline_reconnecting") {
+      networkInspectorToggleDotElement.classList.add("inspector-toggle-dot-offline");
+      inspectorStreamStatusPillElement.classList.add("inspector-state-pill-offline");
+      inspectorStreamStatusPillElement.textContent = "Offline";
+      inspectorControlPlaneStateElement.classList.add("inspector-plane-offline");
+      inspectorControlPlaneStateElement.textContent = "Offline · Reconnecting";
+    } else {
+      inspectorStreamStatusPillElement.textContent = "Idle";
+      inspectorControlPlaneStateElement.classList.add("inspector-plane-disconnected");
+      inspectorControlPlaneStateElement.textContent = "Disconnected";
+    }
+
+    const congestionWindowPackets = Number(telemetry.congestion_window_packets) || 0;
+    const availableWindowPackets = Number(telemetry.available_window_packet_count) || 0;
+    const slowStartThresholdPackets = Number(telemetry.slow_start_threshold_packets) || 0;
+    const inFlightPackets = Number(telemetry.in_flight_packet_count) || 0;
+    const sackFastRetransmissionCount =
+      Number(telemetry.sack_fast_retransmission_count) || 0;
+    const timeoutRetransmissionCount =
+      Number(telemetry.timeout_retransmission_count) || 0;
+    const totalRetransmissionCount = Number(telemetry.total_retransmission_count) || 0;
+    const retransmissionTimeoutMilliseconds =
+      Number(telemetry.retransmission_timeout_milliseconds) || 1000;
+    const smoothedRoundTripTimeMilliseconds =
+      telemetry.smoothed_round_trip_time_milliseconds;
+
+    if (controlPlaneState === "connected") {
+      if (typeof smoothedRoundTripTimeMilliseconds === "number") {
+        networkInspectorToggleMetricElement.textContent =
+          `cwnd ${congestionWindowPackets.toFixed(0)} · ${smoothedRoundTripTimeMilliseconds.toFixed(1)} ms`;
+      } else {
+        networkInspectorToggleMetricElement.textContent =
+          `cwnd ${congestionWindowPackets.toFixed(0)}`;
+      }
+    } else if (controlPlaneState === "offline_reconnecting") {
+      networkInspectorToggleMetricElement.textContent =
+        `Outbox ${telemetry.offline_outbox_count || 0}`;
+    } else {
+      networkInspectorToggleMetricElement.textContent = "cwnd --";
+    }
+
+    inspectorSessionIdElement.textContent = telemetry.session_id
+      ? `Session #${telemetry.session_id}`
+      : "Session --";
+    inspectorControlPlaneEndpointElement.textContent =
+      telemetry.server_control_plane_endpoint || "--";
+    inspectorLocalTcpEndpointElement.textContent =
+      telemetry.local_control_plane_endpoint || "--";
+    inspectorLocalUdpEndpointElement.textContent =
+      telemetry.local_data_plane_udp_endpoint || "--";
+    inspectorServerUdpEndpointElement.textContent =
+      telemetry.server_data_plane_udp_endpoint || "--";
+    inspectorHeartbeatSummaryElement.textContent =
+      `${telemetry.heartbeats_sent_count || 0} sent · ${telemetry.heartbeats_acknowledged_count || 0} ack`;
+
+    const congestionPhase = String(telemetry.congestion_phase || "idle");
+    inspectorCubicPhaseElement.classList.toggle(
+      "inspector-phase-pill-ca",
+      congestionPhase === "congestion_avoidance"
+    );
+    if (congestionPhase === "slow_start") {
+      inspectorCubicPhaseElement.textContent =
+        `Slow Start · ss ${slowStartThresholdPackets.toFixed(0)}`;
+    } else if (congestionPhase === "congestion_avoidance") {
+      inspectorCubicPhaseElement.textContent =
+        `CUBIC CA · ss ${slowStartThresholdPackets.toFixed(0)}`;
+    } else {
+      inspectorCubicPhaseElement.textContent = "Idle";
+    }
+
+    inspectorCongestionWindowElement.textContent =
+      `${congestionWindowPackets.toFixed(1)} pkts`;
+    const congestionWindowFillPercentage = Math.min(
+      100,
+      Math.max(0, (congestionWindowPackets / MAXIMUM_CUBIC_WINDOW_PACKETS) * 100)
+    );
+    inspectorCubicBarFillElement.style.width =
+      `${congestionWindowFillPercentage.toFixed(1)}%`;
+
+    if (typeof smoothedRoundTripTimeMilliseconds === "number") {
+      inspectorSmoothedRoundTripTimeElement.textContent =
+        `${smoothedRoundTripTimeMilliseconds.toFixed(2)} ms`;
+    } else {
+      inspectorSmoothedRoundTripTimeElement.textContent =
+        hasTelemetrySnapshot && controlPlaneState === "connected"
+          ? "Sampling..."
+          : "-- ms";
+    }
+    inspectorRetransmissionTimeoutElement.textContent =
+      `RTO ${retransmissionTimeoutMilliseconds.toFixed(1)} ms`;
+
+    inspectorSackRetransmitsElement.textContent = String(sackFastRetransmissionCount);
+    inspectorSackRetransmitsElement.classList.toggle(
+      "inspector-kpi-value-alert",
+      totalRetransmissionCount > 0
+    );
+    inspectorRetransmitBreakdownElement.textContent =
+      `Total ${totalRetransmissionCount} · Timeout ${timeoutRetransmissionCount}`;
+
+    inspectorInFlightPacketsElement.textContent =
+      `${inFlightPackets} / ${availableWindowPackets}`;
+    inspectorOutboxSummaryElement.textContent =
+      `Outbox ${telemetry.offline_outbox_count || 0} queued`;
+
+    const isEncrypted = Boolean(telemetry.is_encrypted);
+    inspectorEncryptionBadgeElement.textContent = isEncrypted ? "Encrypted" : "Inactive";
+    inspectorEncryptionBadgeElement.classList.toggle(
+      "inspector-security-pill-active",
+      isEncrypted
+    );
+    inspectorCipherSuiteElement.textContent = telemetry.cipher_suite || "--";
+    inspectorKeyFingerprintElement.textContent =
+      telemetry.session_key_fingerprint || "----";
+    inspectorCapturedTimestampElement.textContent =
+      formatMessageTimestamp(telemetry.captured_at_iso) || "--:--:--";
+
+    renderActiveStreamsInspectorList(telemetry.active_streams);
+    renderCubicWindowSparkline();
+  }
+
+  function applyNetworkTelemetrySnapshot(telemetryPayload) {
+    if (!telemetryPayload || typeof telemetryPayload !== "object") {
+      return;
+    }
+    workspaceState.networkTelemetry = telemetryPayload;
+    if (telemetryPayload.control_plane_state === "connected") {
+      const congestionWindowSample =
+        Number(telemetryPayload.congestion_window_packets) || 0;
+      workspaceState.cubicWindowHistory.push(congestionWindowSample);
+      if (workspaceState.cubicWindowHistory.length > MAXIMUM_SPARKLINE_SAMPLE_COUNT) {
+        workspaceState.cubicWindowHistory.shift();
+      }
+    } else if (telemetryPayload.control_plane_state === "disconnected") {
+      workspaceState.cubicWindowHistory = [];
+    }
+    renderNetworkInspectorTelemetry();
   }
 
   function applyStateSnapshot(snapshotPayload) {
@@ -1192,7 +1673,14 @@
     if (typeof snapshotPayload.offline_outbox_count === "number") {
       workspaceState.offlineOutboxCount = snapshotPayload.offline_outbox_count;
     }
+    if (snapshotPayload.network_telemetry) {
+      applyNetworkTelemetrySnapshot(snapshotPayload.network_telemetry);
+    }
     if (!workspaceState.isConnected && !workspaceState.isServerUnreachable) {
+      if (!snapshotPayload.network_telemetry) {
+        workspaceState.networkTelemetry = null;
+        workspaceState.cubicWindowHistory = [];
+      }
       workspaceState.onlineUsers = [];
       workspaceState.offlineOutboxCount = 0;
       resetChatWorkspaceState();
@@ -1315,6 +1803,7 @@
       showComposerErrorMessage("");
       if (!connectedPayload.is_resumed_session) {
         resetChatWorkspaceState();
+        workspaceState.cubicWindowHistory = [];
       }
       workspaceState.isConnected = Boolean(connectedPayload.is_connected);
       workspaceState.isEncrypted = Boolean(connectedPayload.is_encrypted);
@@ -1370,6 +1859,11 @@
     eventSource.addEventListener("message_delivery", (streamEvent) => {
       const deliveryPayload = JSON.parse(streamEvent.data);
       handleMessageDeliveryUpdate(deliveryPayload);
+    });
+
+    eventSource.addEventListener("network_telemetry", (streamEvent) => {
+      const telemetryEnvelope = JSON.parse(streamEvent.data);
+      applyNetworkTelemetrySnapshot(telemetryEnvelope.telemetry);
     });
 
     eventSource.addEventListener("session_disconnected", (streamEvent) => {
@@ -1599,6 +2093,27 @@
     selectConversationThread("global", null);
   });
 
+  networkInspectorToggleButtonElement.addEventListener("click", () => {
+    setNetworkInspectorOpen(!workspaceState.isNetworkInspectorOpen);
+  });
+
+  networkInspectorCloseButtonElement.addEventListener("click", () => {
+    setNetworkInspectorOpen(false);
+  });
+
+  document.addEventListener("keydown", (keyboardEvent) => {
+    if (
+      keyboardEvent.altKey &&
+      !keyboardEvent.ctrlKey &&
+      !keyboardEvent.metaKey &&
+      keyboardEvent.key.toLowerCase() === "i" &&
+      !workspaceViewElement.hidden
+    ) {
+      keyboardEvent.preventDefault();
+      setNetworkInspectorOpen(!workspaceState.isNetworkInspectorOpen);
+    }
+  });
+
   async function attemptReconnectSession() {
     if (workspaceState.isReconnecting || workspaceState.isConnected) {
       return;
@@ -1794,5 +2309,6 @@
     }
   });
 
+  restoreNetworkInspectorDrawerPreference();
   connectSseEventStream();
 })();

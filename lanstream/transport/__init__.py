@@ -15,6 +15,7 @@ from lanstream.transport.data_plane_link import (
     DEFAULT_RETRANSMISSION_CHECK_INTERVAL_SECONDS,
     DataPlaneLinkClosedError,
     DataPlaneSessionLink,
+    DataPlaneStreamTelemetrySnapshot,
     DataPlaneTelemetrySnapshot,
     disable_windows_udp_connection_reset,
 )
@@ -56,6 +57,7 @@ __all__: list[str] = [
     "DEFAULT_RETRANSMISSION_CHECK_INTERVAL_SECONDS",
     "DataPlaneLinkClosedError",
     "DataPlaneSessionLink",
+    "DataPlaneStreamTelemetrySnapshot",
     "DataPlaneTelemetrySnapshot",
     "DeliveredFileStreamSegment",
     "DeliveredStreamMessage",
